@@ -2,6 +2,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QSize
 from zftail.services.labelme_launcher import LabelMeLauncher
+from zftail.ui.review_page import ReviewPage
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QMainWindow,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QSplitter,
+    QDialog,
 )
 
 # 支持的图片格式
@@ -34,6 +36,7 @@ class MainWindow(QMainWindow):
 
         # LabelMe 进程
         self.labelme_launcher = LabelMeLauncher(self)
+        self.review_dialog = None
 
         self.init_ui()
 
@@ -45,11 +48,15 @@ class MainWindow(QMainWindow):
         self.annotate_button = QPushButton("开始标注")
         self.annotate_button.clicked.connect(self.start_labelme)
 
+        self.review_button = QPushButton("质量检测")
+        self.review_button.clicked.connect(self.open_review_page)
+
         self.folder_label = QLabel("未选择图片文件夹")
 
         top_layout = QHBoxLayout()
         top_layout.addWidget(self.import_button)
         top_layout.addWidget(self.annotate_button)
+        top_layout.addWidget(self.review_button)
         top_layout.addWidget(self.folder_label)
 
         # 左侧图片列表
@@ -197,6 +204,29 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             f"已启动 LabelMe：{image_path.name}"
         )
+
+    def open_review_page(self):
+        """打开质量检测窗口"""
+        if self.review_dialog is None:
+            self.review_dialog = QDialog(self)
+
+            self.review_dialog.setWindowTitle(
+                "ZFTail Studio - Quality Review"
+            )
+
+            self.review_dialog.resize(1250, 850)
+
+            layout = QVBoxLayout(self.review_dialog)
+
+            self.review_page = ReviewPage(
+                self.review_dialog
+            )
+
+            layout.addWidget(self.review_page)
+
+        self.review_dialog.show()
+        self.review_dialog.raise_()
+        self.review_dialog.activateWindow()
 
     # 自适应图片预览
     def update_preview(self):

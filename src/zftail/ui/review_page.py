@@ -1,0 +1,812 @@
+import csv
+
+from collections import Counter
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QSize
+from PySide6.QtGui import QPixmap, QColor
+from PySide6.QtWidgets import (
+    QWidget,
+    QLabel,
+    QPushButton,
+    QLineEdit,
+    QFileDialog,
+    QMessageBox,
+    QVBoxLayout,
+    QHBoxLayout,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QListWidget,
+    QGroupBox,
+    QProgressDialog,
+    QApplication,
+    QAbstractItemView,
+)
+
+from zftail.services.quality_checker import (
+    QualityChecker,
+    CheckStatus,
+)
+
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+
+class ReviewPage(QWidget):
+    """ZFTail Studio 图像质量检测与人工审核界面。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+        self.image_folder = None
+        self.annotation_folder = None
+        self.labels_path = None
+
+        self.current_pixmap = QPixmap()
+
+        self.checker = QualityChecker()
+
+        # 图片路径 -> 检测报告
+        self.reports = {}
+
+        # 图片路径 -> 人工审核状态
+        self.review_status = {}
+
+        self.image_paths = []
+
+        self.init_ui()
+
+        # 默认寻找项目中的类别配置文件
+        project_root = Path(__file__).resolve().parents[3]
+        default_labels = project_root / "configs" / "labels.json"
+
+        if default_labels.is_file():
+            self.labels_path = default_labels
+            self.labels_edit.setText(str(default_labels))
+
+    def init_ui(self):
+
+        self.setWindowTitle("ZFTail Studio - Quality Review")
+
+        main_layout = QVBoxLayout(self)
+
+        # 数据目录选择区域
+        folder_group = QGroupBox("数据集路径")
+
+        folder_layout = QVBoxLayout(folder_group)
+
+        # 图片目录
+        image_layout = QHBoxLayout()
+
+        self.image_folder_edit = QLineEdit()
+        self.image_folder_edit.setReadOnly(True)
+        self.image_folder_edit.setPlaceholderText("请选择图片文件夹")
+
+        self.image_folder_button = QPushButton("选择图片目录")
+        self.image_folder_button.clicked.connect(
+            self.select_image_folder
+        )
+
+        image_layout.addWidget(QLabel("Images:"))
+        image_layout.addWidget(self.image_folder_edit)
+        image_layout.addWidget(self.image_folder_button)
+
+        # JSON目录
+        annotation_layout = QHBoxLayout()
+
+        self.annotation_folder_edit = QLineEdit()
+        self.annotation_folder_edit.setReadOnly(True)
+        self.annotation_folder_edit.setPlaceholderText("请选择 LabelMe JSON 文件夹")
+
+        self.annotation_folder_button = QPushButton("选择JSON目录")
+        self.annotation_folder_button.clicked.connect(
+            self.select_annotation_folder
+        )
+
+        annotation_layout.addWidget(QLabel("Annotations:"))
+        annotation_layout.addWidget(self.annotation_folder_edit)
+        annotation_layout.addWidget(self.annotation_folder_button)
+
+        # 类别配置
+        labels_layout = QHBoxLayout()
+
+        self.labels_edit = QLineEdit()
+        self.labels_edit.setReadOnly(True)
+        self.labels_edit.setPlaceholderText("可选：选择 labels.json")
+
+        self.labels_button = QPushButton("选择类别配置")
+        self.labels_button.clicked.connect(
+            self.select_labels_file
+        )
+
+        labels_layout.addWidget(QLabel("Classes:"))
+        labels_layout.addWidget(self.labels_edit)
+        labels_layout.addWidget(self.labels_button)
+
+        folder_layout.addLayout(image_layout)
+        folder_layout.addLayout(annotation_layout)
+        folder_layout.addLayout(labels_layout)
+
+        main_layout.addWidget(folder_group)
+
+        # 2. 统计区域
+        summary_layout = QHBoxLayout()
+
+        self.pass_label = QLabel("PASS: 0")
+        self.warning_label = QLabel("WARNING: 0")
+        self.fail_label = QLabel("FAIL: 0")
+        self.total_label = QLabel("TOTAL: 0")
+
+        self.pass_label.setStyleSheet(
+            "color: #27864A; font-weight: bold;"
+        )
+
+        self.warning_label.setStyleSheet(
+            "color: #C18A20; font-weight: bold;"
+        )
+
+        self.fail_label.setStyleSheet(
+            "color: #D04444; font-weight: bold;"
+        )
+
+        self.total_label.setStyleSheet(
+            "font-weight: bold;"
+        )
+
+        for label in (
+            self.pass_label,
+            self.warning_label,
+            self.fail_label,
+            self.total_label,
+        ):
+            summary_layout.addWidget(label)
+
+        summary_layout.addStretch()
+
+        self.run_button = QPushButton("开始批量检测")
+        self.run_button.clicked.connect(
+            self.run_quality_check
+        )
+
+        self.export_button = QPushButton("导出质量报告")
+        self.export_button.clicked.connect(
+            self.export_report
+        )
+
+        self.export_button.setEnabled(False)
+
+        summary_layout.addWidget(self.run_button)
+        summary_layout.addWidget(self.export_button)
+
+        main_layout.addLayout(summary_layout)
+
+        # 图片列表
+        self.image_table = QTableWidget()
+
+        self.image_table.setColumnCount(4)
+
+        self.image_table.setHorizontalHeaderLabels([
+            "图片名称",
+            "标注文件",
+            "QC 状态",
+            "人工审核",
+        ])
+
+        self.image_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+
+        self.image_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+
+        self.image_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+
+        self.image_table.horizontalHeader().setStretchLastSection(True)
+
+        self.image_table.currentCellChanged.connect(
+            self.show_selected_report
+        )
+
+        # 图片预览
+        self.preview_label = QLabel("请选择并检测图片")
+
+        self.preview_label.setAlignment(
+            Qt.AlignmentFlag.AlignCenter
+        )
+
+        self.preview_label.setMinimumSize(350, 280)
+
+        self.preview_label.setStyleSheet("""
+            QLabel {
+                background-color: #252525;
+                color: white;
+                border: 1px solid #555555;
+            }
+        """)
+
+        # 检测详情
+        self.detail_list = QListWidget()
+
+        detail_group = QGroupBox("质量检测详情")
+
+        detail_layout = QVBoxLayout(detail_group)
+        detail_layout.addWidget(self.detail_list)
+
+        # 右侧布局
+        right_widget = QWidget()
+
+        right_layout = QVBoxLayout(right_widget)
+
+        right_layout.addWidget(self.preview_label, 3)
+        right_layout.addWidget(detail_group, 2)
+
+        # 人工审核
+        review_group = QGroupBox("人工审核")
+
+        review_layout = QHBoxLayout(review_group)
+
+        self.pending_button = QPushButton("待处理")
+        self.approved_button = QPushButton("通过")
+        self.rejected_button = QPushButton("不通过")
+
+        self.pending_button.clicked.connect(
+            lambda: self.set_review_status("待处理")
+        )
+
+        self.approved_button.clicked.connect(
+            lambda: self.set_review_status("通过")
+        )
+
+        self.rejected_button.clicked.connect(
+            lambda: self.set_review_status("不通过")
+        )
+
+        review_layout.addWidget(self.pending_button)
+        review_layout.addWidget(self.approved_button)
+        review_layout.addWidget(self.rejected_button)
+
+        right_layout.addWidget(review_group)
+
+        # 主体分割布局
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        splitter.addWidget(self.image_table)
+        splitter.addWidget(right_widget)
+
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+
+        main_layout.addWidget(splitter)
+
+        self.status_label = QLabel("等待导入数据集")
+
+        main_layout.addWidget(self.status_label)
+
+    # 选择图片目录
+    def select_image_folder(self):
+
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "选择图片文件夹",
+            str(Path.home())
+        )
+
+        if not folder:
+            return
+
+        self.image_folder = Path(folder)
+
+        self.image_folder_edit.setText(str(self.image_folder))
+
+    # 选择 JSON 目录
+    def select_annotation_folder(self):
+
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "选择 LabelMe JSON 文件夹",
+            str(Path.home())
+        )
+
+        if not folder:
+            return
+
+        self.annotation_folder = Path(folder)
+
+        self.annotation_folder_edit.setText(
+            str(self.annotation_folder)
+        )
+
+    # 选择类别配置
+    def select_labels_file(self):
+
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择类别配置",
+            str(Path.home()),
+            "JSON Files (*.json)"
+        )
+
+        if not file_path:
+            return
+
+        self.labels_path = Path(file_path)
+
+        self.labels_edit.setText(str(self.labels_path))
+
+    # 批量质量检测
+    def run_quality_check(self):
+
+        if self.image_folder is None or not self.image_folder.is_dir():
+
+            QMessageBox.warning(
+                self,
+                "提示",
+                "请先选择有效的图片文件夹。"
+            )
+
+            return
+
+        if (
+            self.annotation_folder is not None
+            and not self.annotation_folder.is_dir()
+        ):
+
+            QMessageBox.warning(
+                self,
+                "提示",
+                "JSON 文件夹不存在。"
+            )
+
+            return
+
+        if self.labels_path is not None and not self.labels_path.is_file():
+
+            QMessageBox.warning(
+                self,
+                "提示",
+                "类别配置文件不存在。"
+            )
+
+            return
+
+        if self.labels_path is None:
+
+            QMessageBox.warning(
+                self,
+                "提示",
+                "尚未选择 labels.json，本次检测将跳过类别合法性检查。"
+            )
+
+        self.image_paths = sorted(
+            [
+                path
+                for path in self.image_folder.iterdir()
+                if path.is_file()
+                and path.suffix.lower() in IMAGE_EXTENSIONS
+            ],
+            key=lambda path: path.name.casefold()
+        )
+
+        if not self.image_paths:
+
+            QMessageBox.warning(
+                self,
+                "提示",
+                "图片文件夹中没有找到图片。"
+            )
+
+            return
+
+        # 建立 JSON 文件索引
+        json_index = {}
+
+        if self.annotation_folder is not None:
+
+            for path in self.annotation_folder.iterdir():
+
+                if path.is_file() and path.suffix.lower() == ".json":
+
+                    key = path.stem.casefold()
+
+                    json_index.setdefault(key, []).append(path)
+
+            duplicates = [
+                name
+                for name, paths in json_index.items()
+                if len(paths) > 1
+            ]
+
+            if duplicates:
+
+                QMessageBox.critical(
+                    self,
+                    "JSON 文件重复",
+                    "发现多个同名 JSON 文件，请先整理标注目录：\n"
+                    + "\n".join(duplicates[:10])
+                )
+
+                return
+
+        self.reports.clear()
+
+        progress = QProgressDialog(
+            "正在检测图片...",
+            "取消",
+            0,
+            len(self.image_paths),
+            self
+        )
+
+        progress.setWindowTitle("质量检测")
+        progress.setWindowModality(
+            Qt.WindowModality.WindowModal
+        )
+
+        for index, image_path in enumerate(self.image_paths):
+
+            if progress.wasCanceled():
+                break
+
+            annotation_paths = json_index.get(
+                image_path.stem.casefold(),
+                []
+            )
+
+            annotation_path = (
+                annotation_paths[0]
+                if annotation_paths
+                else None
+            )
+
+            try:
+
+                report = self.checker.check(
+                    image_path=image_path,
+                    annotation_path=annotation_path,
+                    labels_path=self.labels_path
+                )
+
+                self.reports[image_path] = report
+
+                # 新图片默认等待人工审核
+                self.review_status.setdefault(
+                    image_path,
+                    "PENDING"
+                )
+
+            except Exception as error:
+
+                self.status_label.setText(
+                    f"检测异常：{image_path.name}：{error}"
+                )
+
+                progress.close()
+
+                QMessageBox.critical(
+                    self,
+                    "检测失败",
+                    f"检测 {image_path.name} 时发生异常：\n{error}"
+                )
+
+                return
+
+            progress.setValue(index + 1)
+
+            progress.setLabelText(
+                f"正在检测：{image_path.name}"
+            )
+
+            QApplication.processEvents()
+
+        progress.close()
+
+        self.refresh_table()
+        self.update_summary()
+
+        self.export_button.setEnabled(
+            bool(self.reports)
+        )
+
+        self.status_label.setText(
+            f"检测完成：{len(self.reports)} 张图片"
+        )
+
+    # 刷新检测列表
+    def refresh_table(self):
+
+        self.image_table.setRowCount(0)
+
+        for image_path, report in self.reports.items():
+
+            row = self.image_table.rowCount()
+
+            self.image_table.insertRow(row)
+
+            annotation_name = (
+                image_path.stem + ".json"
+                if self.annotation_folder is not None
+                and (self.annotation_folder / (image_path.stem + ".json")).is_file()
+                else "未找到"
+            )
+
+            qc_status = report.overall_status.value
+
+            review_status = self.review_status.get(
+                image_path,
+                "PENDING"
+            )
+
+            values = [
+                image_path.name,
+                annotation_name,
+                qc_status,
+                review_status,
+            ]
+
+            for column, value in enumerate(values):
+
+                item = QTableWidgetItem(value)
+
+                if column == 2:
+
+                    if qc_status == "PASS":
+                        item.setForeground(QColor("#27864A"))
+
+                    elif qc_status == "WARNING":
+                        item.setForeground(QColor("#C18A20"))
+
+                    else:
+                        item.setForeground(QColor("#D04444"))
+
+                self.image_table.setItem(
+                    row,
+                    column,
+                    item
+                )
+
+        self.image_table.resizeColumnsToContents()
+
+        if self.image_table.rowCount() > 0:
+            self.image_table.selectRow(0)
+
+    # 更新统计信息
+    def update_summary(self):
+
+        counter = Counter(
+            report.overall_status.value
+            for report in self.reports.values()
+        )
+
+        self.pass_label.setText(
+            f"PASS: {counter['PASS']}"
+        )
+
+        self.warning_label.setText(
+            f"WARNING: {counter['WARNING']}"
+        )
+
+        self.fail_label.setText(
+            f"FAIL: {counter['FAIL']}"
+        )
+
+        self.total_label.setText(
+            f"TOTAL: {len(self.reports)}"
+        )
+
+    # 显示选中图片和检测详情
+    def show_selected_report(
+        self,
+        current_row,
+        current_column,
+        previous_row,
+        previous_column
+    ):
+
+        if current_row < 0:
+            return
+
+        if current_row >= len(self.reports):
+            return
+
+        image_path = list(self.reports.keys())[current_row]
+
+        report = self.reports[image_path]
+
+        self.current_pixmap = QPixmap(str(image_path))
+
+        self.update_preview()
+
+        self.detail_list.clear()
+
+        self.detail_list.addItem(
+            f"图片：{image_path.name}"
+        )
+
+        self.detail_list.addItem(
+            f"总体状态：{report.overall_status.value}"
+        )
+
+        self.detail_list.addItem(
+            f"图片尺寸：{report.image_width} × {report.image_height}"
+        )
+
+        self.detail_list.addItem(
+            f"亮度：{report.brightness:.2f}"
+            if report.brightness is not None
+            else "亮度：无数据"
+        )
+
+        self.detail_list.addItem(
+            f"对比度：{report.contrast:.2f}"
+            if report.contrast is not None
+            else "对比度：无数据"
+        )
+
+        self.detail_list.addItem(
+            f"清晰度：{report.sharpness:.2f}"
+            if report.sharpness is not None
+            else "清晰度：无数据"
+        )
+
+        self.detail_list.addItem("—— 检测项目 ——")
+
+        for check in report.checks:
+
+            self.detail_list.addItem(
+                f"[{check.status.value}] {check.name}：{check.message}"
+            )
+
+        self.detail_list.addItem(
+            f"人工审核：{self.review_status.get(image_path, 'PENDING')}"
+        )
+
+    # 图片预览自适应
+    def update_preview(self):
+
+        if self.current_pixmap.isNull():
+            return
+
+        available_size = self.preview_label.size() - QSize(20, 20)
+
+        if (
+            available_size.width() <= 0
+            or available_size.height() <= 0
+        ):
+            return
+
+        scaled_pixmap = self.current_pixmap.scaled(
+            available_size,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation
+        )
+
+        self.preview_label.setPixmap(scaled_pixmap)
+
+    def resizeEvent(self, event):
+
+        super().resizeEvent(event)
+
+        self.update_preview()
+
+    # 人工审核
+    def set_review_status(self, status):
+
+        row = self.image_table.currentRow()
+
+        if row < 0:
+            QMessageBox.warning(
+                self,
+                "提示",
+                "请先选择一张图片。"
+            )
+            return
+
+        image_path = list(self.reports.keys())[row]
+
+        self.review_status[image_path] = status
+
+        self.image_table.setItem(
+            row,
+            3,
+            QTableWidgetItem(status)
+        )
+
+        self.show_selected_report(
+            row,
+            0,
+            row,
+            0
+        )
+
+        self.status_label.setText(
+            f"{image_path.name}：人工审核状态已设置为 {status}"
+        )
+
+    # 导出 CSV 质量报告
+    def export_report(self):
+
+        if not self.reports:
+            return
+
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出质量检测报告",
+            str(Path.home() / "qc_report.csv"),
+            "CSV Files (*.csv)"
+        )
+
+        if not file_path:
+            return
+
+        try:
+
+            with open(
+                file_path,
+                "w",
+                newline="",
+                encoding="utf-8-sig"
+            ) as file:
+
+                writer = csv.writer(file)
+
+                writer.writerow([
+                    "image_name",
+                    "annotation_name",
+                    "qc_status",
+                    "review_status",
+                    "image_width",
+                    "image_height",
+                    "brightness",
+                    "contrast",
+                    "sharpness",
+                    "check_details",
+                ])
+
+                for image_path, report in self.reports.items():
+
+                    annotation_name = (
+                        image_path.stem + ".json"
+                        if self.annotation_folder is not None
+                        and (self.annotation_folder / (image_path.stem + ".json")).is_file()
+                        else ""
+                    )
+
+                    details = " | ".join(
+                        f"{item.name}: {item.status.value} - {item.message}"
+                        for item in report.checks
+                    )
+
+                    writer.writerow([
+                        image_path.name,
+                        annotation_name,
+                        report.overall_status.value,
+                        self.review_status.get(
+                            image_path,
+                            "PENDING"
+                        ),
+                        report.image_width,
+                        report.image_height,
+                        report.brightness,
+                        report.contrast,
+                        report.sharpness,
+                        details,
+                    ])
+
+        except OSError as error:
+
+            QMessageBox.critical(
+                self,
+                "导出失败",
+                str(error)
+            )
+
+            return
+
+        QMessageBox.information(
+            self,
+            "导出成功",
+            f"质量报告已保存：\n{file_path}"
+        )
