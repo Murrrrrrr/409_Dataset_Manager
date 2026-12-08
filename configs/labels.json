@@ -1,0 +1,22 @@
+{
+    "classes": [
+        {
+            "id": 0,
+            "name": "vessel",
+            "display_name": "血管",
+            "shape_type": "polygon"
+        },
+        {
+            "id": 1,
+            "name": "tissue_region",
+            "display_name": "组织结构",
+            "shape_type": "polygon"
+        },
+        {
+            "id": 2,
+            "name": "cell",
+            "display_name": "细胞",
+            "shape_type": "polygon"
+        }
+    ]
+}

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "409-dataset-manager"
+version = "0.1.0"
+description = "Zebrafish Tail Image Annotation and Dataset Manager"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "labelme>=7.11.1",
+    "pillow>=13.0.0",
+    "PySide6==6.11.3",
+]
+
+[project.scripts]
+zftail-studio = "zftail.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

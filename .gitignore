@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 虚拟环境
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+
+# macOS
+.DS_Store
+# windows
+Thumb.db
+desktop.ini
+
+# 测试文件
+.pytest_cache/
+
+# Build
+build/
+dist/
+
+# 本地测试数据
+workspace_data/
+!workspace_data/.gitkeep
+
+# 测试覆盖率文件
+.coverage
+htmlcov/
+
+# 本地环境配置
+.env
+.env.*
+!.env.example
+
+# 日志文件
+*.log
