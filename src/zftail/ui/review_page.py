@@ -1,12 +1,25 @@
-
 import csv
 
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSize
-from PySide6.QtGui import QPixmap, QColor
+
+from PySide6.QtCore import (
+    Qt,
+    QRectF,
+    QPointF,
+)
+
+from PySide6.QtGui import (
+    QPixmap,
+    QColor,
+    QPainter,
+    QPen,
+    QBrush,
+    QPolygonF,
+)
+
 
 from PySide6.QtWidgets import (
     QWidget,
@@ -21,6 +34,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QListWidget,
+    QListWidgetItem,
     QGroupBox,
     QProgressDialog,
     QApplication,
@@ -29,6 +43,7 @@ from PySide6.QtWidgets import (
 
 from zftail.services.quality_checker import (
     QualityChecker,
+    CheckStatus,
 )
 
 from zftail.services.review_record_service import (
@@ -50,6 +65,245 @@ REVIEW_STATUS_LABELS = {
     "APPROVED": "通过",
     "REJECTED": "不通过",
 }
+
+
+class PolygonPreviewLabel(QLabel):
+    """在原始图片上叠加绘制 LabelMe 标注对象。"""
+
+    def __init__(self, parent=None):
+        super().__init__("请选择并检测图片", parent)
+
+        self._source_pixmap = QPixmap()
+        self._polygon_shapes = []
+        self._selected_shape_index = None
+
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumSize(350, 280)
+
+        self.setStyleSheet("""
+            QLabel {
+                background-color: #252525;
+                color: white;
+                border: 1px solid #555555;
+            }
+        """)
+
+    def set_image(self, pixmap):
+        """设置原始图片，保留原始分辨率用于坐标映射。"""
+
+        self._source_pixmap = QPixmap(pixmap)
+
+        if self._source_pixmap.isNull():
+            self.setText("图片无法读取")
+        else:
+            self.setText("")
+
+        self.update()
+
+    def set_annotations(self, shapes):
+        """设置当前图片的全部标注对象。"""
+
+        self._polygon_shapes = list(shapes or [])
+        self.update()
+
+    def set_selected_shape(self, shape_index):
+        """设置当前需要突出显示的标注对象编号。"""
+
+        self._selected_shape_index = shape_index
+        self.update()
+
+    def _target_image_rect(self):
+        """计算原图在预览控件中的等比例显示区域。"""
+
+        if self._source_pixmap.isNull():
+            return QRectF()
+
+        available = self.contentsRect().adjusted(
+            10, 10, -10, -10
+        )
+
+        if available.width() <= 0 or available.height() <= 0:
+            return QRectF()
+
+        scaled_size = self._source_pixmap.size().scaled(
+            available.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+        )
+
+        left = (
+            available.left()
+            + (available.width() - scaled_size.width()) / 2
+        )
+
+        top = (
+            available.top()
+            + (available.height() - scaled_size.height()) / 2
+        )
+
+        return QRectF(
+            left,
+            top,
+            scaled_size.width(),
+            scaled_size.height(),
+        )
+
+    def _map_point(self, point, target_rect, clamp=False):
+        """将原图坐标转换为预览控件坐标。"""
+
+        x, y = point
+
+        image_width = self._source_pixmap.width()
+        image_height = self._source_pixmap.height()
+
+        if clamp:
+            x = min(max(x, 0), image_width - 1)
+            y = min(max(y, 0), image_height - 1)
+
+        return QPointF(
+            target_rect.left()
+            + x * target_rect.width() / image_width,
+            target_rect.top()
+            + y * target_rect.height() / image_height,
+        )
+
+    def paintEvent(self, event):
+        """绘制原图、标注轮廓及异常顶点。"""
+
+        if self._source_pixmap.isNull():
+            super().paintEvent(event)
+            return
+
+        painter = QPainter(self)
+
+        painter.setRenderHint(
+            QPainter.RenderHint.Antialiasing,
+            True,
+        )
+
+        painter.fillRect(
+            self.rect(),
+            QColor("#252525"),
+        )
+
+        target_rect = self._target_image_rect()
+
+        if target_rect.isEmpty():
+            painter.end()
+            return
+
+        painter.drawPixmap(
+            target_rect,
+            self._source_pixmap,
+            QRectF(self._source_pixmap.rect()),
+        )
+
+        painter.save()
+        painter.setClipRect(target_rect)
+
+        for shape in self._polygon_shapes:
+
+            points = list(shape.points)
+
+            if not points:
+                continue
+
+            is_selected = (
+                shape.shape_index == self._selected_shape_index
+            )
+
+            if is_selected:
+                color = QColor("#FFD54F")
+
+            elif shape.status == CheckStatus.FAIL:
+                color = QColor("#FF4D4F")
+
+            elif shape.status == CheckStatus.WARNING:
+                color = QColor("#FFB020")
+
+            else:
+                color = QColor("#35C46A")
+
+            mapped_points = [
+                self._map_point(
+                    point,
+                    target_rect,
+                )
+                for point in points
+            ]
+
+            painter.setPen(
+                QPen(
+                    color,
+                    3.0 if is_selected else 2.0,
+                )
+            )
+
+            fill_color = QColor(color)
+            fill_color.setAlpha(28)
+
+            painter.setBrush(QBrush(fill_color))
+
+            polygon = QPolygonF(mapped_points)
+
+            if (
+                shape.shape_type == "polygon"
+                and len(mapped_points) >= 3
+            ):
+                painter.drawPolygon(polygon)
+
+            elif len(mapped_points) >= 2:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPolyline(polygon)
+
+            elif len(mapped_points) == 1:
+                painter.drawEllipse(
+                    mapped_points[0],
+                    3.5,
+                    3.5,
+                )
+
+            # 异常对象顶点标记
+            if shape.status != CheckStatus.PASS:
+
+                marker_color = (
+                    QColor("#FF4D4F")
+                    if shape.status == CheckStatus.FAIL
+                    else QColor("#FFB020")
+                )
+
+                painter.setPen(
+                    QPen(QColor("#FFFFFF"), 1.0)
+                )
+
+                painter.setBrush(QBrush(marker_color))
+
+                for point in points:
+
+                    marker_point = self._map_point(
+                        point,
+                        target_rect,
+                        clamp=True,
+                    )
+
+                    painter.drawEllipse(
+                        marker_point,
+                        4.0 if is_selected else 3.0,
+                        4.0 if is_selected else 3.0,
+                    )
+
+        painter.restore()
+
+        painter.setPen(
+            QPen(QColor("#555555"), 1.0)
+        )
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        painter.drawRect(
+            self.rect().adjusted(0, 0, -1, -1)
+        )
+
+        painter.end()
 
 
 class ReviewPage(QWidget):
@@ -301,23 +555,42 @@ class ReviewPage(QWidget):
 
         # ---------------- 图片预览 ----------------
 
-        self.preview_label = QLabel(
-            "请选择并检测图片"
+        self.preview_label = PolygonPreviewLabel()
+
+        # ---------------- 标注异常对象列表 ----------------
+
+        self.polygon_issue_list = QListWidget()
+
+        self.polygon_issue_list.setMinimumHeight(80)
+        self.polygon_issue_list.setMaximumHeight(150)
+
+        self.polygon_issue_list.currentRowChanged.connect(
+            self.select_polygon_issue
         )
 
-        self.preview_label.setAlignment(
-            Qt.AlignmentFlag.AlignCenter
+        polygon_issue_group = QGroupBox(
+            "标注异常对象"
         )
 
-        self.preview_label.setMinimumSize(350, 280)
+        polygon_issue_layout = QVBoxLayout(
+            polygon_issue_group
+        )
 
-        self.preview_label.setStyleSheet("""
-            QLabel {
-                background-color: #252525;
-                color: white;
-                border: 1px solid #555555;
-            }
-        """)
+        polygon_legend = QLabel(
+            "绿色：正常    红色：错误    橙色：警告    黄色：当前选中"
+        )
+
+        polygon_legend.setStyleSheet(
+            "color: #777777; font-size: 11px;"
+        )
+
+        polygon_issue_layout.addWidget(
+            polygon_legend
+        )
+
+        polygon_issue_layout.addWidget(
+            self.polygon_issue_list
+        )
 
         # ---------------- 检测详情 ----------------
 
@@ -342,6 +615,11 @@ class ReviewPage(QWidget):
         right_layout.addWidget(
             self.preview_label,
             3
+        )
+
+        right_layout.addWidget(
+            polygon_issue_group,
+            1
         )
 
         right_layout.addWidget(
@@ -575,6 +853,14 @@ class ReviewPage(QWidget):
         self.review_note_edit.clear()
 
         self.current_pixmap = QPixmap()
+
+        self.preview_label.set_image(
+            self.current_pixmap
+        )
+
+        self.preview_label.set_annotations([])
+
+        self.polygon_issue_list.clear()
 
         # 获取图片
         self.image_paths = sorted(
@@ -1110,10 +1396,137 @@ class ReviewPage(QWidget):
 
         self.update_preview()
 
+        # 更新标注叠加层和异常对象列表
+        self._populate_polygon_issues(report)
+
         # 更新检测详情
         self._populate_details(
             image_path,
             report
+        )
+
+    def _populate_polygon_issues(self, report):
+        """显示当前图片的异常对象，并将全部标注交给预览控件。"""
+
+        self.preview_label.set_annotations(
+            report.polygon_shapes
+        )
+
+        self.preview_label.set_selected_shape(None)
+
+        self.polygon_issue_list.blockSignals(True)
+        self.polygon_issue_list.clear()
+
+        issues_by_shape = {}
+
+        for issue in report.polygon_issues:
+            issues_by_shape.setdefault(
+                issue.shape_index,
+                []
+            ).append(issue)
+
+        if not report.polygon_shapes:
+
+            item = QListWidgetItem(
+                "没有可显示的标注对象。"
+            )
+
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+
+            self.polygon_issue_list.addItem(item)
+
+        elif not issues_by_shape:
+
+            item = QListWidgetItem(
+                "未发现标注异常。"
+            )
+
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+
+            self.polygon_issue_list.addItem(item)
+
+        else:
+
+            shape_info_by_index = {
+                shape.shape_index: shape
+                for shape in report.polygon_shapes
+            }
+
+            for shape_index in sorted(issues_by_shape):
+
+                issues = issues_by_shape[shape_index]
+
+                shape_info = shape_info_by_index.get(
+                    shape_index
+                )
+
+                if shape_info is None:
+                    continue
+
+                status = (
+                    CheckStatus.FAIL
+                    if any(
+                        issue.status == CheckStatus.FAIL
+                        for issue in issues
+                    )
+                    else CheckStatus.WARNING
+                )
+
+                messages = list(dict.fromkeys(
+                    issue.message
+                    for issue in issues
+                ))
+
+                message_text = "；".join(messages)
+
+                item_text = (
+                    f"[{status.value}] "
+                    f"#{shape_index} "
+                    f"{shape_info.label} "
+                    f"({shape_info.shape_type})："
+                    f"{message_text}"
+                )
+
+                item = QListWidgetItem(item_text)
+
+                item.setData(
+                    Qt.ItemDataRole.UserRole,
+                    shape_index,
+                )
+
+                item.setForeground(
+                    QColor(
+                        "#D04444"
+                        if status == CheckStatus.FAIL
+                        else "#C18A20"
+                    )
+                )
+
+                self.polygon_issue_list.addItem(item)
+
+        self.polygon_issue_list.setCurrentRow(-1)
+
+        self.polygon_issue_list.blockSignals(False)
+
+    def select_polygon_issue(self, row):
+        """点击异常对象后，在图片上突出显示对应标注。"""
+
+        item = self.polygon_issue_list.item(row)
+
+        if item is None:
+            self.preview_label.set_selected_shape(None)
+            return
+
+        shape_index = item.data(
+            Qt.ItemDataRole.UserRole
+        )
+
+        if shape_index is None:
+            self.preview_label.set_selected_shape(None)
+            return
+
+        self.preview_label.set_selected_shape(
+            int(shape_index)
         )
 
     def _populate_details(
@@ -1213,41 +1626,17 @@ class ReviewPage(QWidget):
     # =====================================================
 
     def update_preview(self):
+        """更新原图及标注叠加显示。"""
 
-        if self.current_pixmap.isNull():
-
-            self.preview_label.setText(
-                "图片无法读取"
-            )
-
-            return
-
-        available_size = (
-            self.preview_label.size()
-            - QSize(20, 20)
-        )
-
-        if (
-            available_size.width() <= 0
-            or available_size.height() <= 0
-        ):
-            return
-
-        scaled_pixmap = self.current_pixmap.scaled(
-            available_size,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation
-        )
-
-        self.preview_label.setPixmap(
-            scaled_pixmap
+        self.preview_label.set_image(
+            self.current_pixmap
         )
 
     def resizeEvent(self, event):
 
         super().resizeEvent(event)
 
-        self.update_preview()
+        self.preview_label.update()
 
     # =====================================================
     # 9. 人工审核状态

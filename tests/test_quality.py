@@ -1,3 +1,4 @@
+
 import json
 import tempfile
 import unittest
@@ -254,6 +255,198 @@ class TestQualityChecker(unittest.TestCase):
         self.assertEqual(
             report.overall_status,
             CheckStatus.FAIL
+        )
+
+    def test_polygon_visualization_data(self):
+        """正常 Polygon 应输出可视化数据。"""
+
+        self.create_json()
+
+        report = self.checker.check(
+            self.image_path,
+            self.json_path,
+            self.labels_path
+        )
+
+        self.assertEqual(len(report.polygon_shapes), 1)
+
+        self.assertEqual(
+            report.polygon_shapes[0].shape_index,
+            1
+        )
+
+        self.assertEqual(
+            report.polygon_shapes[0].label,
+            "cell"
+        )
+
+        self.assertEqual(
+            report.polygon_shapes[0].status,
+            CheckStatus.PASS
+        )
+
+        self.assertEqual(report.polygon_issues, [])
+
+    def test_out_of_bounds_polygon_has_structured_issue(self):
+        """越界 Polygon 应输出完整异常信息。"""
+
+        invalid_shape = {
+            "label": "cell",
+            "points": [
+                [10, 10],
+                [120, 10],
+                [50, 50]
+            ],
+            "shape_type": "polygon"
+        }
+
+        self.create_json(shapes=[invalid_shape])
+
+        report = self.checker.check(
+            self.image_path,
+            self.json_path,
+            self.labels_path
+        )
+
+        self.assertEqual(len(report.polygon_issues), 1)
+
+        issue = report.polygon_issues[0]
+
+        self.assertEqual(issue.shape_index, 1)
+        self.assertEqual(issue.label, "cell")
+        self.assertEqual(issue.issue_type, "out_of_bounds")
+        self.assertEqual(issue.status, CheckStatus.FAIL)
+        self.assertEqual(issue.points[1], (120.0, 10.0))
+
+    def test_duplicate_vertices_are_warning(self):
+        """重复顶点应保留 WARNING 级别。"""
+
+        invalid_shape = {
+            "label": "cell",
+            "points": [
+                [10, 10],
+                [50, 10],
+                [50, 50],
+                [10, 10]
+            ],
+            "shape_type": "polygon"
+        }
+
+        self.create_json(shapes=[invalid_shape])
+
+        report = self.checker.check(
+            self.image_path,
+            self.json_path,
+            self.labels_path
+        )
+
+        self.assertEqual(
+            report.overall_status,
+            CheckStatus.WARNING
+        )
+
+        self.assertEqual(
+            report.polygon_issues[0].issue_type,
+            "duplicate_vertices"
+        )
+
+        self.assertEqual(
+            report.polygon_issues[0].status,
+            CheckStatus.WARNING
+        )
+
+    def test_polygon_with_less_than_three_points(self):
+        """少于三个顶点应判定为 FAIL。"""
+
+        invalid_shape = {
+            "label": "cell",
+            "points": [
+                [10, 10],
+                [50, 10]
+            ],
+            "shape_type": "polygon"
+        }
+
+        self.create_json(shapes=[invalid_shape])
+
+        report = self.checker.check(
+            self.image_path,
+            self.json_path,
+            self.labels_path
+        )
+
+        self.assertEqual(
+            report.polygon_issues[0].issue_type,
+            "insufficient_points"
+        )
+
+        self.assertEqual(
+            report.polygon_shapes[0].status,
+            CheckStatus.FAIL
+        )
+
+    def test_zero_area_polygon(self):
+        """共线顶点构成的零面积 Polygon 应判定为 FAIL。"""
+
+        invalid_shape = {
+            "label": "cell",
+            "points": [
+                [10, 10],
+                [30, 30],
+                [50, 50]
+            ],
+            "shape_type": "polygon"
+        }
+
+        self.create_json(shapes=[invalid_shape])
+
+        report = self.checker.check(
+            self.image_path,
+            self.json_path,
+            self.labels_path
+        )
+
+        self.assertTrue(
+            any(
+                issue.issue_type == "zero_area"
+                and issue.status == CheckStatus.FAIL
+                for issue in report.polygon_issues
+            )
+        )
+
+    def test_non_polygon_shape_is_warning(self):
+        """非 Polygon 对象应输出 WARNING。"""
+
+        invalid_shape = {
+            "label": "cell",
+            "points": [
+                [10, 10],
+                [50, 50]
+            ],
+            "shape_type": "line"
+        }
+
+        self.create_json(shapes=[invalid_shape])
+
+        report = self.checker.check(
+            self.image_path,
+            self.json_path,
+            self.labels_path
+        )
+
+        self.assertEqual(
+            report.polygon_issues[0].issue_type,
+            "non_polygon_shape"
+        )
+
+        self.assertEqual(
+            report.polygon_issues[0].status,
+            CheckStatus.WARNING
+        )
+
+        self.assertEqual(
+            report.polygon_shapes[0].shape_type,
+            "line"
         )
 
 
