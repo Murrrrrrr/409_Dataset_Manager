@@ -1,250 +1,921 @@
-from pathlib import Path
+"""409 数据集管理器：在已验收主窗口上增加图片整理工具。"""
 
-from PySide6.QtCore import Qt, QSize
-from zftail.services.labelme_launcher import LabelMeLauncher
-from zftail.ui.review_page import ReviewPage
-from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import (
-    QMainWindow,
-    QWidget,
-    QPushButton,
-    QLabel,
-    QListWidget,
-    QListWidgetItem,
-    QFileDialog,
-    QMessageBox,
-    QVBoxLayout,
-    QHBoxLayout,
-    QSplitter,
-    QDialog,
+import sys
+import tomllib
+
+from importlib.metadata import (
+    PackageNotFoundError,
+    version,
 )
 
-# 支持的图片格式
-IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg"]
+from pathlib import Path
 
-class MainWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("409数据集管理器")
-        self.resize(1100, 720)
+from PySide6.QtCore import (
+    Qt,
+    QThread,
+    QUrl,
+    Signal,
+)
 
-        # 当前图片文件夹
-        self.current_folder = None
+from PySide6.QtGui import (
+    QDesktopServices,
+    QPixmap,
+    QShortcut,
+)
 
-        # 当前预览图片
-        self.current_pixmap = QPixmap()
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+)
 
-        # LabelMe 进程
-        self.labelme_launcher = LabelMeLauncher(self)
-        self.review_dialog = None
+from zftail.services.batch_editor import build
 
-        self.init_ui()
+from zftail.ui.main_window_base import (
+    MainWindow as BaseWindow,
+    ZoomableImageLabel,
+)
 
-    def init_ui(self):
-        # 顶部工具栏
-        self.import_button = QPushButton("导入图片文件夹")
-        self.import_button.clicked.connect(self.select_image_folder)
+from zftail.ui.negative_samples import run as negatives
 
-        self.annotate_button = QPushButton("开始标注")
-        self.annotate_button.clicked.connect(self.start_labelme)
 
-        self.review_button = QPushButton("质量检测")
-        self.review_button.clicked.connect(self.open_review_page)
+def button(layout, title, slot):
 
-        self.folder_label = QLabel("未选择图片文件夹")
+    b = QPushButton(title)
 
-        top_layout = QHBoxLayout()
-        top_layout.addWidget(self.import_button)
-        top_layout.addWidget(self.annotate_button)
-        top_layout.addWidget(self.review_button)
-        top_layout.addWidget(self.folder_label)
+    b.clicked.connect(slot)
 
-        # 左侧图片列表
-        self.image_list = QListWidget()
-        self.image_list.setMinimumWidth(250)
-        self.image_list.currentItemChanged.connect(self.show_selected_image)
+    layout.addWidget(b)
 
-        left_widget = QWidget()
-        left_layout = QVBoxLayout(left_widget)
-        left_title = QLabel("图片列表")
-        left_layout.addWidget(left_title)
-        left_layout.addWidget(self.image_list)
+    return b
 
-        # 右侧图片预览
-        self.preview_label = QLabel("请先导入图片文件夹")
-        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.setMinimumSize(500, 400)
-        self.preview_label.setStyleSheet(
-            """
-            QLabel {
-                background-color: #252525;
-                color: white;
-                border: 1px solid #555555;
-            }
-            """
+
+def accent(b):
+
+    b.setStyleSheet(
+        """
+        QPushButton {
+            background: #176461;
+            color: white;
+            border-radius: 5px;
+            padding: 5px 10px;
+            font-weight: 600;
+        }
+
+        QPushButton:hover {
+            background: #117773;
+        }
+
+        QPushButton:disabled {
+            background: #819c9a;
+        }
+        """
+    )
+
+
+class CopyTask(QThread):
+
+    progress = Signal(int)
+
+    def run(self):
+
+        try:
+
+            self.result = build(
+                self.rows,
+                self.folder,
+                self.progress.emit
+            )
+
+        except Exception as exc:
+
+            self.error = str(exc)
+
+
+class Editor(QDialog):
+
+    def __init__(self, parent, paths):
+
+        super().__init__(parent)
+
+        self.setWindowTitle(
+            "整理图片 · 另存为独立批次"
         )
 
-        # 主体布局
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.addWidget(left_widget)
-        splitter.addWidget(self.preview_label)
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 3)
+        self.resize(940, 580)
 
-        # 主窗口布局
-        main_widget = QWidget()
-        main_layout = QVBoxLayout(main_widget)
-        main_layout.addLayout(top_layout)
-        main_layout.addWidget(splitter)
+        self.task = None
+        self.output = None
 
-        self.setCentralWidget(main_widget)
+        root = QVBoxLayout(self)
 
-        self.statusBar().showMessage("欢迎使用409数据集管理器")
+        root.addWidget(
+            QLabel(
+                "双击“新主名”改名，扩展名自动保留。"
+                "移除仅影响本次清单。"
+            )
+        )
 
-    # 选择图片文件夹
-    def select_image_folder(self):
+        row = QHBoxLayout()
+
+        root.addLayout(row)
+
+        self.actions = [
+            button(
+                row,
+                "批量添加图片",
+                self.pick
+            ),
+            button(
+                row,
+                "指定选中行的标注目录",
+                self.assign
+            ),
+            button(
+                row,
+                "移除选中行",
+                self.remove
+            ),
+        ]
+
+        row.addStretch()
+
+        self.count = QLabel()
+
+        row.addWidget(self.count)
+
+        # 图片管理表格
+        self.table = QTableWidget(0, 3)
+
+        self.table.setHorizontalHeaderLabels([
+            "原图路径",
+            "新主名",
+            "标注目录"
+        ])
+
+        self.table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+
+        self.table.setAlternatingRowColors(True)
+
+        self.table.setColumnWidth(0, 380)
+        self.table.setColumnWidth(1, 200)
+
+        self.table.horizontalHeader().setStretchLastSection(
+            True
+        )
+
+        root.addWidget(self.table)
+
+        # 后台复制进度
+        self.bar = QProgressBar()
+
+        self.bar.hide()
+
+        root.addWidget(self.bar)
+
+        row = QHBoxLayout()
+
+        root.addLayout(row)
+
+        row.addWidget(
+            QLabel(
+                "自定义标注目录请手动指定。"
+                "新批次需要重新划分。"
+            )
+        )
+
+        row.addStretch()
+
+        self.actions.append(
+            button(
+                row,
+                "取消",
+                self.reject
+            )
+        )
+
+        self.actions.append(
+            button(
+                row,
+                "另存并打开…",
+                self.save
+            )
+        )
+
+        accent(self.actions[-1])
+
+        for action in self.actions:
+
+            action.setAutoDefault(False)
+
+        self.add(paths)
+
+    def add(self, paths):
+
+        t = self.table
+
+        seen = {
+            t.item(i, 0).text()
+            for i in range(t.rowCount())
+        }
+
+        for path in paths:
+
+            if str(path) in seen:
+
+                continue
+
+            seen.add(str(path))
+
+            i = t.rowCount()
+
+            t.insertRow(i)
+
+            for j, value in enumerate((
+                str(path),
+                Path(path).stem,
+                "自动查找"
+            )):
+
+                item = QTableWidgetItem(value)
+
+                if j != 1:
+
+                    item.setFlags(
+                        item.flags()
+                        & ~Qt.ItemFlag.ItemIsEditable
+                    )
+
+                    item.setToolTip(value)
+
+                t.setItem(
+                    i,
+                    j,
+                    item
+                )
+
+        self.count.setText(
+            f"{t.rowCount()} 张"
+        )
+
+    def pick(self):
+
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择图片，可多次添加",
+            "",
+            "图片 (*.jpg *.jpeg *.png *.JPG *.JPEG *.PNG)"
+        )
+
+        self.add(files)
+
+    def selected(self):
+
+        rows = [
+            x.row()
+            for x in (
+                self.table
+                .selectionModel()
+                .selectedRows()
+            )
+        ]
+
+        if not rows:
+
+            QMessageBox.information(
+                self,
+                "提示",
+                "请先选择一行或多行。"
+            )
+
+        return rows
+
+    def assign(self):
+
+        rows = self.selected()
+
+        if not rows:
+
+            return
+
         folder = QFileDialog.getExistingDirectory(
             self,
-            "选择图片文件夹",
-            str(Path.home())
+            "选择真实标注目录"
+        )
+
+        if folder:
+
+            for i in rows:
+
+                item = self.table.item(i, 2)
+
+                item.setText(folder)
+
+                item.setToolTip(folder)
+
+    def remove(self):
+
+        for i in sorted(
+            self.selected(),
+            reverse=True
+        ):
+
+            self.table.removeRow(i)
+
+        self.add([])
+
+    def save(self):
+
+        t = self.table
+
+        if not t.rowCount():
+
+            QMessageBox.information(
+                self,
+                "提示",
+                "请先添加图片。"
+            )
+
+            return
+
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "选择新批次的父目录"
         )
 
         if not folder:
+
             return
 
-        self.load_image_folder(folder)
+        task = CopyTask(self)
 
-    # 加载图片文件夹
-    def load_image_folder(self, folder):
-        folder_path = Path(folder)
+        task.rows = []
 
-        image_paths = sorted(
-            [
-                path
-                for path in folder_path.iterdir()
-                if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
-            ],
-            key=lambda path: path.name.casefold()
+        for i in range(t.rowCount()):
+
+            p, name, d = (
+                t.item(i, j).text()
+                for j in range(3)
+            )
+
+            task.rows.append((
+                Path(p),
+                name,
+                None if d == "自动查找"
+                else Path(d)
+            ))
+
+        task.folder = folder
+        task.error = None
+
+        self.task = task
+
+        self.bar.setRange(
+            0,
+            len(task.rows)
         )
 
-        self.image_list.clear()
-        self.current_pixmap = QPixmap()
-        self.preview_label.clear()
+        self.bar.setValue(0)
 
-        self.current_folder = folder_path
-        self.folder_label.setText(str(folder_path))
+        self.bar.show()
 
-        if not image_paths:
-            self.preview_label.setText("该文件夹中没有支持的图片（png/jpg/jpeg）")
-            self.statusBar().showMessage("没有找到可用图片")
+        for widget in [
+            t,
+            *self.actions
+        ]:
+
+            widget.setEnabled(False)
+
+        task.progress.connect(
+            self.bar.setValue
+        )
+
+        task.finished.connect(
+            self.done_copy
+        )
+
+        task.start()
+
+    def done_copy(self):
+
+        task, self.task = (
+            self.task,
+            None
+        )
+
+        task.deleteLater()
+
+        if task.error is None:
+
+            self.output = task.result
+
+            self.accept()
+
+        else:
+
+            self.bar.hide()
+
+            for widget in [
+                self.table,
+                *self.actions
+            ]:
+
+                widget.setEnabled(True)
+
+            QMessageBox.warning(
+                self,
+                "无法生成批次",
+                task.error
+            )
+
+    def reject(self):
+
+        if self.task is None:
+
+            super().reject()
+
+
+class MainWindow(BaseWindow):
+
+    def __init__(self):
+
+        super().__init__()
+
+        self.working = False
+
+        # 第二行工具栏
+        tools = QHBoxLayout()
+
+        layout = self.centralWidget().layout()
+
+        top = layout.itemAt(0).layout()
+
+        top.removeWidget(
+            self.folder_label
+        )
+
+        top.addStretch()
+
+        layout.insertLayout(
+            1,
+            tools
+        )
+
+        layout.insertWidget(
+            2,
+            self.folder_label
+        )
+
+        self.folder_label.setTextFormat(
+            Qt.TextFormat.PlainText
+        )
+
+        self.folder_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+
+        self.image_list.setAlternatingRowColors(
+            True
+        )
+
+        accent(self.import_button)
+
+        # 文件名搜索
+        self.search = QLineEdit()
+
+        self.search.setPlaceholderText(
+            "搜索文件名"
+        )
+
+        self.search.setClearButtonEnabled(
+            True
+        )
+
+        self.search.textChanged.connect(
+            self.filter_items
+        )
+
+        tools.addWidget(
+            self.search,
+            1
+        )
+
+        # 图片数量
+        self.count = QLabel("0 / 0")
+
+        tools.addWidget(self.count)
+
+        # 管理功能按钮
+        button(
+            tools,
+            "刷新",
+            self.refresh
+        ).setToolTip(
+            "刷新当前目录（F5）"
+        )
+
+        button(
+            tools,
+            "批量导入与整理",
+            self.organize
+        )
+
+        button(
+            tools,
+            "生成负样本",
+            self.negative
+        )
+
+        button(
+            tools,
+            "打开目录",
+            self.open_folder
+        )
+
+        button(
+            tools,
+            "关于",
+            self.about
+        )
+
+        # 快捷键
+        QShortcut(
+            "F5",
+            self,
+            activated=self.refresh
+        )
+
+        QShortcut(
+            "Ctrl+F",
+            self,
+            activated=self.search.setFocus
+        )
+
+    def filter_items(self):
+
+        q = (
+            self.search.text()
+            .strip()
+            .casefold()
+        )
+
+        first = -1
+        n = 0
+
+        for i in range(
+            self.image_list.count()
+        ):
+
+            item = self.image_list.item(i)
+
+            show = q in item.text().casefold()
+
+            item.setHidden(not show)
+
+            if show:
+
+                n += 1
+
+                if first == -1:
+
+                    first = i
+
+        current = (
+            self.image_list.currentItem()
+        )
+
+        if n and (
+            current is None
+            or current.isHidden()
+        ):
+
+            self.image_list.setCurrentRow(
+                first
+            )
+
+        elif (
+            not n
+            and self.image_list.count()
+        ):
+
+            self.image_list.setCurrentRow(-1)
+
+            self.current_pixmap = QPixmap()
+
+            self.preview_label.set_source_pixmap(
+                None,
+                "没有匹配的图片"
+            )
+
+            self.statusBar().showMessage(
+                "没有匹配的图片"
+            )
+
+        self.count.setText(
+            f"{n} / {self.image_list.count()}"
+        )
+
+    def load_image_folder(self, folder):
+
+        try:
+
+            path = Path(folder).resolve(
+                strict=True
+            )
+
+            same = (
+                self.current_folder == path
+            )
+
+            old = (
+                self.image_list.currentItem()
+            )
+
+            name = (
+                old.text()
+                if same and old
+                else None
+            )
+
+            super().load_image_folder(path)
+
+        except (
+            OSError,
+            RuntimeError
+        ) as e:
+
+            QMessageBox.warning(
+                self,
+                "无法读取目录",
+                str(e)
+            )
+
             return
 
-        # 将图片添加到左侧列表
-        for image_path in image_paths:
-            item = QListWidgetItem(image_path.name)
-            item.setData(Qt.ItemDataRole.UserRole, str(image_path))
-            self.image_list.addItem(item)
+        if not same:
 
-        # 自动选择第一张图片
-        self.image_list.setCurrentRow(0)
-        self.statusBar().showMessage(f"成功导入 {len(image_paths)} 张图片")
+            self.search.clear()
 
-    # 显示选中图片
-    def show_selected_image(self, current, previous=None):
-        if current is None:
-            return
+        if name:
 
-        image_path = current.data(Qt.ItemDataRole.UserRole)
-        self.current_pixmap = QPixmap(image_path)
+            found = self.image_list.findItems(
+                name,
+                Qt.MatchFlag.MatchExactly
+            )
 
-        if self.current_pixmap.isNull():
-            self.preview_label.setText("图片无法读取")
-            self.statusBar().showMessage("图片读取失败")
-            return
+            if found:
 
-        self.update_preview()
-        self.statusBar().showMessage(f"当前图片：{Path(image_path).name}")
+                self.image_list.setCurrentItem(
+                    found[0]
+                )
 
-    def start_labelme(self):
-        """使用 LabelMe 打开当前选中的图片。"""
+        self.filter_items()
 
-        current_item = self.image_list.currentItem()
+    def refresh(self):
 
-        if current_item is None:
+        if self.current_folder:
+
+            self.load_image_folder(
+                self.current_folder
+            )
+
+            page = self.dataset_split_dialog
+
+            if page and not page.busy:
+
+                page.invalidate_plan()
+
+        else:
+
+            self.select_image_folder()
+
+    def open_folder(self):
+
+        if not self.current_folder:
+
+            self.select_image_folder()
+
+        elif not QDesktopServices.openUrl(
+            QUrl.fromLocalFile(
+                str(self.current_folder)
+            )
+        ):
+
             QMessageBox.warning(
                 self,
                 "提示",
-                "请先选择一张图片。"
+                "无法打开当前目录。"
             )
+
+    def available(self):
+
+        if self.working:
+
+            return False
+
+        if self.labelme_launcher.is_running():
+
+            QMessageBox.information(
+                self,
+                "提示",
+                "请先保存并关闭 LabelMe。"
+            )
+
+            return False
+
+        for d in (
+            self.review_dialog,
+            self.statistics_dialog,
+            self.coco_export_dialog,
+            self.dataset_split_dialog,
+            self.training_export_dialog
+        ):
+
+            if d and (
+                d.isVisible()
+                or getattr(d, "busy", False)
+                or getattr(d, "_thread", None)
+                is not None
+            ):
+
+                QMessageBox.information(
+                    self,
+                    "提示",
+                    "请先完成任务并关闭其他操作页面。"
+                )
+
+                return False
+
+        return True
+
+    def organize(self):
+
+        if not self.available():
+
             return
 
-        image_path = Path(
-            current_item.data(Qt.ItemDataRole.UserRole)
+        paths = [
+            self.image_list.item(i).data(
+                Qt.ItemDataRole.UserRole
+            )
+            for i in range(
+                self.image_list.count()
+            )
+        ]
+
+        dialog = Editor(
+            self,
+            paths
         )
+
+        self.working = True
 
         try:
-            self.labelme_launcher.start(image_path)
 
-        except FileNotFoundError as error:
-            QMessageBox.warning(
-                self,
-                "文件不存在",
-                str(error)
-            )
+            if dialog.exec():
+
+                # 清除原数据集的页面状态
+                for d in (
+                    self.review_dialog,
+                    self.statistics_dialog,
+                    self.coco_export_dialog,
+                    self.dataset_split_dialog,
+                    self.training_export_dialog
+                ):
+
+                    if d is not None:
+
+                        d.deleteLater()
+
+                self.review_dialog = None
+                self.review_page = None
+                self.statistics_dialog = None
+
+                self.coco_export_dialog = None
+                self.dataset_split_dialog = None
+
+                self.training_export_dialog = None
+                self.training_export_last_split = None
+                self.training_export_folder = None
+
+                self.load_image_folder(
+                    dialog.output
+                )
+
+                self.statusBar().showMessage(
+                    f"已另存至 {dialog.output}，"
+                    "请重新检查并划分"
+                )
+
+        finally:
+
+            self.working = False
+
+            dialog.deleteLater()
+
+    def negative(self):
+
+        if not self.available():
+
             return
 
-        except RuntimeError as error:
-            QMessageBox.warning(
-                self,
-                "LabelMe 启动提示",
-                str(error)
-            )
-            return
+        self.working = True
 
-        self.statusBar().showMessage(
-            f"已启动 LabelMe：{image_path.name}"
+        self.setEnabled(False)
+
+        try:
+
+            negatives()
+
+            if self.dataset_split_dialog:
+
+                self.dataset_split_dialog.invalidate_plan()
+
+            self.statusBar().showMessage(
+                "如有新标注，请重新质检、审核并划分。"
+            )
+
+        finally:
+
+            self.setEnabled(True)
+
+            self.working = False
+
+    def about(self):
+
+        try:
+
+            v = version(
+                "409-dataset-manager"
+            )
+
+        except PackageNotFoundError:
+
+            try:
+
+                path = (
+                    Path(__file__).resolve().parents[3]
+                    / "pyproject.toml"
+                )
+
+                v = tomllib.loads(
+                    path.read_text(
+                        encoding="utf-8"
+                    )
+                )["project"]["version"]
+
+            except (
+                OSError,
+                KeyError,
+                ValueError
+            ):
+
+                v = "未识别"
+
+        QMessageBox.about(
+            self,
+            "关于",
+            f"ZFTail Studio  {v}\n"
+            "409数据集管理器\n"
+            f"Python {sys.version.split()[0]}"
         )
 
-    def open_review_page(self):
-        """打开质量检测窗口"""
-        if self.review_dialog is None:
-            self.review_dialog = QDialog(self)
+    def closeEvent(self, event):
 
-            self.review_dialog.setWindowTitle(
-                "ZFTail Studio - Quality Review"
-            )
+        if self.working:
 
-            self.review_dialog.resize(1250, 850)
+            event.ignore()
 
-            layout = QVBoxLayout(self.review_dialog)
-
-            self.review_page = ReviewPage(
-                self.review_dialog
-            )
-
-            layout.addWidget(self.review_page)
-
-        self.review_dialog.show()
-        self.review_dialog.raise_()
-        self.review_dialog.activateWindow()
-
-    # 自适应图片预览
-    def update_preview(self):
-        if self.current_pixmap.isNull():
             return
 
-        available_size = self.preview_label.size() - QSize(24, 24)
+        if any(
+            getattr(d, "_thread", None) is not None
+            or getattr(d, "busy", False)
+            for d in (
+                self.coco_export_dialog,
+                self.statistics_dialog
+            )
+        ):
 
-        if available_size.width() <= 0 or available_size.height() <= 0:
+            QMessageBox.warning(
+                self,
+                "任务进行中",
+                "请等待统计或导出结束。"
+            )
+
+            event.ignore()
+
             return
 
-        scaled_pixmap = self.current_pixmap.scaled(
-            available_size,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.preview_label.setPixmap(scaled_pixmap)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.update_preview()
+        super().closeEvent(event)

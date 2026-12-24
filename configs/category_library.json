@@ -1,0 +1,44 @@
+{
+    "schema_version": 1,
+    "library_version": "1.0",
+    "categories": [
+        {
+            "key": "vessel",
+            "display_name": "血管",
+            "supercategory": "anatomical_structure",
+            "default_shape_type": "polygon"
+        },
+        {
+            "key": "tissue_region",
+            "display_name": "组织区域",
+            "supercategory": "anatomical_structure",
+            "default_shape_type": "polygon"
+        },
+        {
+            "key": "red_blood_cell",
+            "display_name": "红细胞",
+            "supercategory": "blood_component",
+            "default_shape_type": "polygon"
+        },
+        {
+            "key": "white_blood_cell",
+            "display_name": "白细胞",
+            "supercategory": "blood_component",
+            "default_shape_type": "polygon"
+        },
+        {
+            "key": "platelet",
+            "display_name": "血小板",
+            "supercategory": "blood_component",
+            "default_shape_type": "polygon"
+        },
+        {
+            "key": "cell",
+            "display_name": "历史通用细胞类别",
+            "supercategory": "legacy",
+            "default_shape_type": "polygon",
+            "legacy": true,
+            "mapping_required": true
+        }
+    ]
+}

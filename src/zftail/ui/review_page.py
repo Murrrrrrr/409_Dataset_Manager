@@ -1,31 +1,16 @@
 import csv
-
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-
-from PySide6.QtCore import (
-    Qt,
-    QRectF,
-    QPointF,
-)
-
-from PySide6.QtGui import (
-    QPixmap,
-    QColor,
-    QPainter,
-    QPen,
-    QBrush,
-    QPolygonF,
-)
-
-
+from PySide6.QtCore import Qt, QRectF, QPointF
+from PySide6.QtGui import QPixmap, QColor, QPainter, QPen, QBrush, QPolygonF
 from PySide6.QtWidgets import (
     QWidget,
     QLabel,
     QPushButton,
     QLineEdit,
+    QComboBox,
     QFileDialog,
     QMessageBox,
     QVBoxLayout,
@@ -39,27 +24,19 @@ from PySide6.QtWidgets import (
     QProgressDialog,
     QApplication,
     QAbstractItemView,
+    QSizePolicy,
+    QHeaderView,
 )
 
-from zftail.services.quality_checker import (
-    QualityChecker,
-    CheckStatus,
-)
-
+from zftail.services.quality_checker import QualityChecker, CheckStatus
 from zftail.services.review_record_service import (
     ReviewRecordService,
     ReviewRecordError,
 )
 
 
-IMAGE_EXTENSIONS = {
-    ".jpg",
-    ".jpeg",
-    ".png",
-}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
-
-# 内部使用英文状态，界面显示中文
 REVIEW_STATUS_LABELS = {
     "PENDING": "待处理",
     "APPROVED": "通过",
@@ -68,7 +45,7 @@ REVIEW_STATUS_LABELS = {
 
 
 class PolygonPreviewLabel(QLabel):
-    """在原始图片上叠加绘制 LabelMe 标注对象。"""
+    """支持滚轮缩放，并同步绘制 LabelMe / YOLO 标注对象。"""
 
     def __init__(self, parent=None):
         super().__init__("请选择并检测图片", parent)
@@ -77,26 +54,75 @@ class PolygonPreviewLabel(QLabel):
         self._polygon_shapes = []
         self._selected_shape_index = None
 
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setMinimumSize(350, 280)
+        self._zoom_factor = 1.0
+        self._zoom_anchor_widget = QPointF(0.5, 0.5)
+        self._zoom_anchor_image = QPointF(0.5, 0.5)
 
-        self.setStyleSheet("""
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumSize(220, 180)
+
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
+
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        # 操作提示放在预览区域下方，避免悬浮提示遮挡显微图像。
+        self.setToolTip("")
+
+        self.setStyleSheet(
+            """
             QLabel {
                 background-color: #252525;
                 color: white;
                 border: 1px solid #555555;
             }
-        """)
+            """
+        )
 
     def set_image(self, pixmap):
-        """设置原始图片，保留原始分辨率用于坐标映射。"""
+        """设置原始图片；切换图片时恢复适应窗口的缩放状态。"""
 
-        self._source_pixmap = QPixmap(pixmap)
+        new_pixmap = (
+            QPixmap(pixmap)
+            if pixmap is not None
+            else QPixmap()
+        )
+
+        old_key = (
+            self._source_pixmap.cacheKey()
+            if not self._source_pixmap.isNull()
+            else None
+        )
+
+        new_key = (
+            new_pixmap.cacheKey()
+            if not new_pixmap.isNull()
+            else None
+        )
+
+        image_changed = old_key != new_key
+        self._source_pixmap = new_pixmap
+
+        if image_changed:
+            self.reset_zoom()
 
         if self._source_pixmap.isNull():
             self.setText("图片无法读取")
         else:
             self.setText("")
+
+        self.update()
+
+    def reset_zoom(self):
+        """恢复图片完整适应预览区域。"""
+
+        self._zoom_factor = 1.0
+
+        self._zoom_anchor_widget = QPointF(0.5, 0.5)
+        self._zoom_anchor_image = QPointF(0.5, 0.5)
 
         self.update()
 
@@ -113,7 +139,7 @@ class PolygonPreviewLabel(QLabel):
         self.update()
 
     def _target_image_rect(self):
-        """计算原图在预览控件中的等比例显示区域。"""
+        """计算原图在预览控件中的显示区域。"""
 
         if self._source_pixmap.isNull():
             return QRectF()
@@ -125,30 +151,36 @@ class PolygonPreviewLabel(QLabel):
         if available.width() <= 0 or available.height() <= 0:
             return QRectF()
 
-        scaled_size = self._source_pixmap.size().scaled(
+        fit_size = self._source_pixmap.size().scaled(
             available.size(),
             Qt.AspectRatioMode.KeepAspectRatio,
         )
 
-        left = (
+        target_width = fit_size.width() * self._zoom_factor
+        target_height = fit_size.height() * self._zoom_factor
+
+        anchor_x = (
             available.left()
-            + (available.width() - scaled_size.width()) / 2
+            + available.width() * self._zoom_anchor_widget.x()
         )
 
-        top = (
+        anchor_y = (
             available.top()
-            + (available.height() - scaled_size.height()) / 2
+            + available.height() * self._zoom_anchor_widget.y()
         )
+
+        left = anchor_x - target_width * self._zoom_anchor_image.x()
+        top = anchor_y - target_height * self._zoom_anchor_image.y()
 
         return QRectF(
             left,
             top,
-            scaled_size.width(),
-            scaled_size.height(),
+            target_width,
+            target_height,
         )
 
     def _map_point(self, point, target_rect, clamp=False):
-        """将原图坐标转换为预览控件坐标。"""
+        """将原图坐标映射到预览控件坐标。"""
 
         x, y = point
 
@@ -177,6 +209,11 @@ class PolygonPreviewLabel(QLabel):
 
         painter.setRenderHint(
             QPainter.RenderHint.Antialiasing,
+            True,
+        )
+
+        painter.setRenderHint(
+            QPainter.RenderHint.SmoothPixmapTransform,
             True,
         )
 
@@ -224,10 +261,7 @@ class PolygonPreviewLabel(QLabel):
                 color = QColor("#35C46A")
 
             mapped_points = [
-                self._map_point(
-                    point,
-                    target_rect,
-                )
+                self._map_point(point, target_rect)
                 for point in points
             ]
 
@@ -246,7 +280,7 @@ class PolygonPreviewLabel(QLabel):
             polygon = QPolygonF(mapped_points)
 
             if (
-                shape.shape_type == "polygon"
+                shape.shape_type in ("polygon", "rectangle")
                 and len(mapped_points) >= 3
             ):
                 painter.drawPolygon(polygon)
@@ -305,6 +339,96 @@ class PolygonPreviewLabel(QLabel):
 
         painter.end()
 
+    def wheelEvent(self, event):
+        """以鼠标所在图像位置为锚点进行滚轮缩放。"""
+
+        if self._source_pixmap.isNull():
+            event.ignore()
+            return
+
+        delta = event.angleDelta().y()
+
+        if delta == 0:
+
+            pixel_delta = event.pixelDelta().y()
+
+            if pixel_delta == 0:
+                event.ignore()
+                return
+
+            steps = pixel_delta / 120.0
+
+        else:
+            steps = delta / 120.0
+
+        target_rect = self._target_image_rect()
+        cursor_pos = event.position()
+
+        if target_rect.isEmpty():
+            event.ignore()
+            return
+
+        if target_rect.contains(cursor_pos):
+
+            image_x = (
+                (cursor_pos.x() - target_rect.left())
+                / target_rect.width()
+            )
+
+            image_y = (
+                (cursor_pos.y() - target_rect.top())
+                / target_rect.height()
+            )
+
+            available = self.contentsRect().adjusted(
+                10, 10, -10, -10
+            )
+
+            widget_x = (
+                (cursor_pos.x() - available.left())
+                / max(available.width(), 1)
+            )
+
+            widget_y = (
+                (cursor_pos.y() - available.top())
+                / max(available.height(), 1)
+            )
+
+            self._zoom_anchor_image = QPointF(
+                min(max(image_x, 0.0), 1.0),
+                min(max(image_y, 0.0), 1.0),
+            )
+
+            self._zoom_anchor_widget = QPointF(
+                min(max(widget_x, 0.0), 1.0),
+                min(max(widget_y, 0.0), 1.0),
+            )
+
+        else:
+
+            self._zoom_anchor_image = QPointF(0.5, 0.5)
+            self._zoom_anchor_widget = QPointF(0.5, 0.5)
+
+        self._zoom_factor *= 1.2 ** steps
+
+        self._zoom_factor = min(
+            max(self._zoom_factor, 0.1),
+            20.0,
+        )
+
+        if abs(self._zoom_factor - 1.0) < 0.015:
+            self.reset_zoom()
+        else:
+            self.update()
+
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        """双击图片恢复适应窗口。"""
+
+        self.reset_zoom()
+        event.accept()
+
 
 class ReviewPage(QWidget):
     """ZFTail Studio 图像质量检测与人工审核界面。"""
@@ -312,6 +436,13 @@ class ReviewPage(QWidget):
     def __init__(self, parent=None):
 
         super().__init__(parent)
+
+        self.setMinimumSize(820, 560)
+
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
 
         self.image_folder = None
         self.annotation_folder = None
@@ -321,26 +452,19 @@ class ReviewPage(QWidget):
 
         self.checker = QualityChecker()
 
-        # 图片路径 -> 质量检测报告
         self.reports = {}
 
-        # 审核记录服务
         self.review_record_service = None
-
-        # 相对图片路径 -> 人工审核记录
         self.review_records = {}
 
-        # 图片名称 -> JSON 路径
         self.annotation_index = {}
 
-        # 当前正在编辑审核备注的图片
         self.current_review_note_image = None
 
         self.image_paths = []
 
         self.init_ui()
 
-        # 默认寻找项目中的类别配置文件
         project_root = Path(__file__).resolve().parents[3]
 
         default_labels = (
@@ -350,43 +474,49 @@ class ReviewPage(QWidget):
         )
 
         if default_labels.is_file():
-
             self.labels_path = default_labels
-
-            self.labels_edit.setText(
-                str(default_labels)
-            )
-
-    # =====================================================
-    # 1. 界面初始化
-    # =====================================================
+            self.labels_edit.setText(str(default_labels))
 
     def init_ui(self):
 
-        self.setWindowTitle(
-            "ZFTail Studio - Quality Review"
-        )
+        self.setWindowTitle("ZFTail Studio - Quality Review")
 
         main_layout = QVBoxLayout(self)
+
+        main_layout.setContentsMargins(8, 8, 8, 8)
+        main_layout.setSpacing(6)
 
         # ---------------- 数据集路径 ----------------
 
         folder_group = QGroupBox("数据集路径")
 
+        folder_group.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
+
         folder_layout = QVBoxLayout(folder_group)
+
+        folder_layout.setContentsMargins(8, 8, 8, 8)
+        folder_layout.setSpacing(5)
 
         # 图片目录
         image_layout = QHBoxLayout()
 
         self.image_folder_edit = QLineEdit()
         self.image_folder_edit.setReadOnly(True)
+        self.image_folder_edit.setMinimumWidth(0)
+
+        self.image_folder_edit.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+
         self.image_folder_edit.setPlaceholderText(
             "请选择图片文件夹"
         )
 
-        self.image_folder_button = QPushButton(
-            "选择图片目录"
-        )
+        self.image_folder_button = QPushButton("选择图片目录")
 
         self.image_folder_button.clicked.connect(
             self.select_image_folder
@@ -396,67 +526,102 @@ class ReviewPage(QWidget):
         image_layout.addWidget(self.image_folder_edit)
         image_layout.addWidget(self.image_folder_button)
 
-        # JSON目录
+        # 标注文件目录
         annotation_layout = QHBoxLayout()
 
         self.annotation_folder_edit = QLineEdit()
         self.annotation_folder_edit.setReadOnly(True)
+        self.annotation_folder_edit.setMinimumWidth(0)
+
+        self.annotation_folder_edit.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+
         self.annotation_folder_edit.setPlaceholderText(
-            "请选择 LabelMe JSON 文件夹"
+            "请选择 LabelMe JSON / YOLO TXT 文件夹"
         )
 
         self.annotation_folder_button = QPushButton(
-            "选择JSON目录"
+            "选择标注目录"
         )
 
         self.annotation_folder_button.clicked.connect(
             self.select_annotation_folder
         )
 
-        annotation_layout.addWidget(
-            QLabel("Annotations:")
+        annotation_layout.addWidget(QLabel("Annotations:"))
+        annotation_layout.addWidget(self.annotation_folder_edit)
+        annotation_layout.addWidget(self.annotation_folder_button)
+
+        # 标注格式选择
+        format_layout = QHBoxLayout()
+
+        format_layout.addWidget(QLabel("标注格式:"))
+
+        self.annotation_format_combo = QComboBox()
+
+        self.annotation_format_combo.addItem(
+            "自动识别（JSON / YOLO TXT）",
+            "auto",
         )
 
-        annotation_layout.addWidget(
-            self.annotation_folder_edit
+        self.annotation_format_combo.addItem(
+            "LabelMe JSON",
+            "labelme",
         )
 
-        annotation_layout.addWidget(
-            self.annotation_folder_button
+        self.annotation_format_combo.addItem(
+            "YOLO TXT",
+            "yolo",
         )
+
+        format_layout.addWidget(self.annotation_format_combo)
+        format_layout.addSpacing(18)
+        format_layout.addWidget(QLabel("YOLO 类型:"))
+
+        self.yolo_type_combo = QComboBox()
+
+        self.yolo_type_combo.addItem("自动识别", "auto")
+        self.yolo_type_combo.addItem("Detection", "detection")
+        self.yolo_type_combo.addItem("Segmentation", "segmentation")
+
+        self.yolo_type_combo.setToolTip(
+            "非空 TXT 可自动识别；空 TXT 需要明确选择 Detection 或 Segmentation。"
+        )
+
+        format_layout.addWidget(self.yolo_type_combo)
+        format_layout.addStretch()
 
         # 类别配置
         labels_layout = QHBoxLayout()
 
         self.labels_edit = QLineEdit()
         self.labels_edit.setReadOnly(True)
+        self.labels_edit.setMinimumWidth(0)
+
+        self.labels_edit.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
 
         self.labels_edit.setPlaceholderText(
             "可选：选择 labels.json"
         )
 
-        self.labels_button = QPushButton(
-            "选择类别配置"
-        )
+        self.labels_button = QPushButton("选择类别配置")
 
         self.labels_button.clicked.connect(
             self.select_labels_file
         )
 
-        labels_layout.addWidget(
-            QLabel("Classes:")
-        )
-
-        labels_layout.addWidget(
-            self.labels_edit
-        )
-
-        labels_layout.addWidget(
-            self.labels_button
-        )
+        labels_layout.addWidget(QLabel("Classes:"))
+        labels_layout.addWidget(self.labels_edit)
+        labels_layout.addWidget(self.labels_button)
 
         folder_layout.addLayout(image_layout)
         folder_layout.addLayout(annotation_layout)
+        folder_layout.addLayout(format_layout)
         folder_layout.addLayout(labels_layout)
 
         main_layout.addWidget(folder_group)
@@ -492,22 +657,17 @@ class ReviewPage(QWidget):
             self.fail_label,
             self.total_label,
         ):
-
             summary_layout.addWidget(label)
 
         summary_layout.addStretch()
 
-        self.run_button = QPushButton(
-            "开始批量检测"
-        )
+        self.run_button = QPushButton("开始批量检测")
 
         self.run_button.clicked.connect(
             self.run_quality_check
         )
 
-        self.export_button = QPushButton(
-            "导出质量报告"
-        )
+        self.export_button = QPushButton("导出质量报告")
 
         self.export_button.clicked.connect(
             self.export_report
@@ -523,6 +683,13 @@ class ReviewPage(QWidget):
         # ---------------- 图片审核列表 ----------------
 
         self.image_table = QTableWidget()
+
+        self.image_table.setMinimumWidth(250)
+
+        self.image_table.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
 
         self.image_table.setColumnCount(4)
 
@@ -545,8 +712,30 @@ class ReviewPage(QWidget):
             QAbstractItemView.EditTrigger.NoEditTriggers
         )
 
-        self.image_table.horizontalHeader().setStretchLastSection(
-            True
+        header = self.image_table.horizontalHeader()
+
+        header.setSectionResizeMode(
+            0,
+            QHeaderView.ResizeMode.Stretch,
+        )
+
+        header.setSectionResizeMode(
+            1,
+            QHeaderView.ResizeMode.Stretch,
+        )
+
+        header.setSectionResizeMode(
+            2,
+            QHeaderView.ResizeMode.ResizeToContents,
+        )
+
+        header.setSectionResizeMode(
+            3,
+            QHeaderView.ResizeMode.ResizeToContents,
+        )
+
+        self.image_table.verticalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
         )
 
         self.image_table.currentCellChanged.connect(
@@ -555,26 +744,62 @@ class ReviewPage(QWidget):
 
         # ---------------- 图片预览 ----------------
 
+        # 将图片预览放入独立 QGroupBox，标题栏与图片绘制区域分离，
+        # 避免图片或缩放绘制覆盖“图像预览”标题。
         self.preview_label = PolygonPreviewLabel()
 
-        # ---------------- 标注异常对象列表 ----------------
+        self.preview_label.setMinimumSize(220, 180)
+
+        self.preview_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
+
+        preview_group = QGroupBox("图像预览")
+        preview_group.setMinimumHeight(230)
+
+        preview_layout = QVBoxLayout(preview_group)
+
+        preview_layout.setContentsMargins(8, 12, 8, 8)
+        preview_layout.setSpacing(4)
+
+        preview_layout.addWidget(self.preview_label, 1)
+
+        preview_hint = QLabel(
+            "鼠标滚轮：缩放图像    双击：恢复适应窗口"
+        )
+
+        preview_hint.setStyleSheet(
+            "color: #777777; font-size: 11px;"
+        )
+
+        preview_layout.addWidget(preview_hint)
+
+        # ---------------- 标注异常对象 ----------------
 
         self.polygon_issue_list = QListWidget()
 
-        self.polygon_issue_list.setMinimumHeight(80)
-        self.polygon_issue_list.setMaximumHeight(150)
+        self.polygon_issue_list.setMinimumHeight(70)
+
+        self.polygon_issue_list.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
 
         self.polygon_issue_list.currentRowChanged.connect(
             self.select_polygon_issue
         )
 
-        polygon_issue_group = QGroupBox(
-            "标注异常对象"
-        )
+        polygon_issue_group = QGroupBox("标注异常对象")
+
+        polygon_issue_group.setMinimumWidth(180)
 
         polygon_issue_layout = QVBoxLayout(
             polygon_issue_group
         )
+
+        polygon_issue_layout.setContentsMargins(8, 12, 8, 8)
+        polygon_issue_layout.setSpacing(4)
 
         polygon_legend = QLabel(
             "绿色：正常    红色：错误    橙色：警告    黄色：当前选中"
@@ -584,70 +809,71 @@ class ReviewPage(QWidget):
             "color: #777777; font-size: 11px;"
         )
 
-        polygon_issue_layout.addWidget(
-            polygon_legend
-        )
+        polygon_legend.setWordWrap(True)
 
+        polygon_issue_layout.addWidget(polygon_legend)
         polygon_issue_layout.addWidget(
-            self.polygon_issue_list
+            self.polygon_issue_list,
+            1,
         )
 
         # ---------------- 检测详情 ----------------
 
         self.detail_list = QListWidget()
 
-        detail_group = QGroupBox(
-            "质量检测详情"
+        self.detail_list.setMinimumHeight(70)
+
+        self.detail_list.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
         )
+
+        detail_group = QGroupBox("质量检测详情")
+
+        detail_group.setMinimumWidth(180)
 
         detail_layout = QVBoxLayout(detail_group)
 
+        detail_layout.setContentsMargins(8, 12, 8, 8)
+
         detail_layout.addWidget(
-            self.detail_list
+            self.detail_list,
+            1,
         )
 
-        # ---------------- 右侧布局 ----------------
-
-        right_widget = QWidget()
-
-        right_layout = QVBoxLayout(right_widget)
-
-        right_layout.addWidget(
-            self.preview_label,
-            3
+        # 异常对象与质量详情改为左右并排，减少垂直空间占用。
+        lower_splitter = QSplitter(
+            Qt.Orientation.Horizontal
         )
 
-        right_layout.addWidget(
-            polygon_issue_group,
-            1
-        )
+        lower_splitter.setChildrenCollapsible(False)
+        lower_splitter.setHandleWidth(6)
 
-        right_layout.addWidget(
-            detail_group,
-            2
-        )
+        lower_splitter.addWidget(polygon_issue_group)
+        lower_splitter.addWidget(detail_group)
+
+        lower_splitter.setStretchFactor(0, 1)
+        lower_splitter.setStretchFactor(1, 1)
+
+        lower_splitter.setSizes([1, 1])
+        lower_splitter.setMinimumHeight(145)
 
         # ---------------- 人工审核 ----------------
 
-        review_group = QGroupBox(
-            "人工审核"
-        )
+        review_group = QGroupBox("人工审核")
+
+        review_group.setMinimumHeight(120)
 
         review_layout = QVBoxLayout(review_group)
 
+        review_layout.setContentsMargins(8, 12, 8, 8)
+        review_layout.setSpacing(6)
+
         button_layout = QHBoxLayout()
 
-        self.pending_button = QPushButton(
-            "待处理"
-        )
-
-        self.approved_button = QPushButton(
-            "通过"
-        )
-
-        self.rejected_button = QPushButton(
-            "不通过"
-        )
+        self.pending_button = QPushButton("待处理")
+        self.approved_button = QPushButton("通过")
+        self.rejected_button = QPushButton("不通过")
 
         self.pending_button.clicked.connect(
             lambda: self.set_review_status("PENDING")
@@ -661,26 +887,15 @@ class ReviewPage(QWidget):
             lambda: self.set_review_status("REJECTED")
         )
 
-        button_layout.addWidget(
-            self.pending_button
-        )
-
-        button_layout.addWidget(
-            self.approved_button
-        )
-
-        button_layout.addWidget(
-            self.rejected_button
-        )
+        button_layout.addWidget(self.pending_button)
+        button_layout.addWidget(self.approved_button)
+        button_layout.addWidget(self.rejected_button)
 
         review_layout.addLayout(button_layout)
 
-        # 审核备注
         note_layout = QHBoxLayout()
 
-        note_layout.addWidget(
-            QLabel("审核备注：")
-        )
+        note_layout.addWidget(QLabel("审核备注："))
 
         self.review_note_edit = QLineEdit()
 
@@ -693,44 +908,92 @@ class ReviewPage(QWidget):
         )
 
         note_layout.addWidget(
-            self.review_note_edit
+            self.review_note_edit,
+            1,
         )
 
         review_layout.addLayout(note_layout)
 
-        right_layout.addWidget(
-            review_group
+        # ---------------- 右侧垂直分区 ----------------
+
+        # 上方预览占主要空间；异常列表和检测详情并排放在中间；
+        # 人工审核位于底部。三个区域分别有独立边界和标题。
+        right_widget = QWidget()
+
+        right_widget.setMinimumWidth(420)
+
+        right_widget.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
         )
 
-        # ---------------- 主体分割布局 ----------------
+        right_layout = QVBoxLayout(right_widget)
+
+        right_layout.setContentsMargins(4, 4, 4, 4)
+        right_layout.setSpacing(4)
+
+        right_splitter = QSplitter(
+            Qt.Orientation.Vertical
+        )
+
+        right_splitter.setChildrenCollapsible(False)
+        right_splitter.setHandleWidth(6)
+
+        right_splitter.addWidget(preview_group)
+        right_splitter.addWidget(lower_splitter)
+        right_splitter.addWidget(review_group)
+
+        right_splitter.setStretchFactor(0, 6)
+        right_splitter.setStretchFactor(1, 3)
+        right_splitter.setStretchFactor(2, 2)
+
+        right_splitter.setSizes([
+            500,
+            190,
+            140,
+        ])
+
+        right_layout.addWidget(
+            right_splitter,
+            1,
+        )
+
+        # ---------------- 主体水平分割布局 ----------------
 
         splitter = QSplitter(
             Qt.Orientation.Horizontal
         )
 
-        splitter.addWidget(
-            self.image_table
-        )
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(6)
 
-        splitter.addWidget(
-            right_widget
-        )
+        splitter.addWidget(self.image_table)
+        splitter.addWidget(right_widget)
 
         splitter.setStretchFactor(0, 2)
         splitter.setStretchFactor(1, 3)
 
-        main_layout.addWidget(splitter)
-
-        self.status_label = QLabel(
-            "等待导入数据集"
-        )
+        splitter.setSizes([
+            420,
+            760,
+        ])
 
         main_layout.addWidget(
-            self.status_label
+            splitter,
+            1,
         )
 
+        self.status_label = QLabel("等待导入数据集")
+
+        self.status_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+
+        main_layout.addWidget(self.status_label)
+
     # =====================================================
-    # 2. 选择数据集路径
+    # 选择数据集路径
     # =====================================================
 
     def select_image_folder(self):
@@ -738,7 +1001,7 @@ class ReviewPage(QWidget):
         folder = QFileDialog.getExistingDirectory(
             self,
             "选择图片文件夹",
-            str(Path.home())
+            str(Path.home()),
         )
 
         if not folder:
@@ -754,8 +1017,8 @@ class ReviewPage(QWidget):
 
         folder = QFileDialog.getExistingDirectory(
             self,
-            "选择 LabelMe JSON 文件夹",
-            str(Path.home())
+            "选择标注文件夹（LabelMe JSON / YOLO TXT）",
+            str(Path.home()),
         )
 
         if not folder:
@@ -773,7 +1036,7 @@ class ReviewPage(QWidget):
             self,
             "选择类别配置",
             str(Path.home()),
-            "JSON Files (*.json)"
+            "JSON Files (*.json)",
         )
 
         if not file_path:
@@ -786,7 +1049,7 @@ class ReviewPage(QWidget):
         )
 
     # =====================================================
-    # 3. 批量质量检测
+    # 批量质量检测
     # =====================================================
 
     def run_quality_check(self):
@@ -799,7 +1062,7 @@ class ReviewPage(QWidget):
             QMessageBox.warning(
                 self,
                 "提示",
-                "请先选择有效的图片文件夹。"
+                "请先选择有效的图片文件夹。",
             )
 
             return
@@ -812,7 +1075,7 @@ class ReviewPage(QWidget):
             QMessageBox.warning(
                 self,
                 "提示",
-                "JSON 文件夹不存在。"
+                "标注文件夹不存在。",
             )
 
             return
@@ -825,7 +1088,7 @@ class ReviewPage(QWidget):
             QMessageBox.warning(
                 self,
                 "提示",
-                "类别配置文件不存在。"
+                "类别配置文件不存在。",
             )
 
             return
@@ -836,20 +1099,19 @@ class ReviewPage(QWidget):
                 self,
                 "提示",
                 "尚未选择 labels.json，"
-                "本次检测将跳过类别合法性检查。"
+                "本次检测将跳过类别合法性检查。",
             )
 
-        # 重新检测前，先保存上一张图片的备注
+        # 重新检测前保存上一张图片的备注
         if self.current_review_note_image is not None:
 
             if not self._save_review_note_value(
                 self.current_review_note_image,
-                self.review_note_edit.text()
+                self.review_note_edit.text(),
             ):
                 return
 
         self.current_review_note_image = None
-
         self.review_note_edit.clear()
 
         self.current_pixmap = QPixmap()
@@ -859,7 +1121,6 @@ class ReviewPage(QWidget):
         )
 
         self.preview_label.set_annotations([])
-
         self.polygon_issue_list.clear()
 
         # 获取图片
@@ -870,7 +1131,7 @@ class ReviewPage(QWidget):
                 if path.is_file()
                 and path.suffix.lower() in IMAGE_EXTENSIONS
             ],
-            key=lambda path: path.name.casefold()
+            key=lambda path: path.name.casefold(),
         )
 
         if not self.image_paths:
@@ -878,13 +1139,24 @@ class ReviewPage(QWidget):
             QMessageBox.warning(
                 self,
                 "提示",
-                "图片文件夹中没有找到图片。"
+                "图片文件夹中没有找到图片。",
             )
 
             return
 
-        # 建立 JSON 文件索引
-        json_index = {}
+        # 建立统一标注文件索引
+        annotation_candidates = {}
+
+        format_mode = self.annotation_format_combo.currentData()
+
+        if format_mode == "labelme":
+            allowed_extensions = {".json"}
+
+        elif format_mode == "yolo":
+            allowed_extensions = {".txt"}
+
+        else:
+            allowed_extensions = {".json", ".txt"}
 
         if self.annotation_folder is not None:
 
@@ -892,39 +1164,44 @@ class ReviewPage(QWidget):
 
                 if (
                     path.is_file()
-                    and path.suffix.lower() == ".json"
+                    and path.suffix.lower() in allowed_extensions
                 ):
 
                     key = path.stem.casefold()
 
-                    json_index.setdefault(
+                    annotation_candidates.setdefault(
                         key,
-                        []
+                        [],
                     ).append(path)
 
-            # 检查重复 JSON
-            duplicates = [
-                name
-                for name, paths in json_index.items()
-                if len(paths) > 1
+        # 检查重复标注文件
+        duplicates = {
+            name: paths
+            for name, paths in annotation_candidates.items()
+            if len(paths) > 1
+        }
+
+        if duplicates:
+
+            duplicate_messages = [
+                f"{name}: {', '.join(path.name for path in paths)}"
+                for name, paths in duplicates.items()
             ]
 
-            if duplicates:
+            QMessageBox.critical(
+                self,
+                "标注文件重复",
+                "发现同名标注文件，无法自动确定使用哪一种格式。\n"
+                "如果同一图片同时存在 JSON 和 TXT，请在“标注格式”中"
+                "明确选择 LabelMe JSON 或 YOLO TXT。\n\n"
+                + "\n".join(duplicate_messages[:10]),
+            )
 
-                QMessageBox.critical(
-                    self,
-                    "JSON 文件重复",
-                    "发现多个同名 JSON 文件，"
-                    "请先整理标注目录：\n"
-                    + "\n".join(duplicates[:10])
-                )
+            return
 
-                return
-
-        # 保存 JSON 索引
         self.annotation_index = {
             key: paths[0]
-            for key, paths in json_index.items()
+            for key, paths in annotation_candidates.items()
         }
 
         # 加载当前数据集的人工审核记录
@@ -943,16 +1220,14 @@ class ReviewPage(QWidget):
             QMessageBox.critical(
                 self,
                 "审核记录读取失败",
-                str(error)
+                str(error),
             )
 
             return
 
         self.review_record_service = new_record_service
-
         self.review_records = new_review_records
 
-        # 清空旧检测结果
         self.reports.clear()
 
         progress = QProgressDialog(
@@ -960,12 +1235,10 @@ class ReviewPage(QWidget):
             "取消",
             0,
             len(self.image_paths),
-            self
+            self,
         )
 
-        progress.setWindowTitle(
-            "质量检测"
-        )
+        progress.setWindowTitle("质量检测")
 
         progress.setWindowModality(
             Qt.WindowModality.WindowModal
@@ -973,33 +1246,28 @@ class ReviewPage(QWidget):
 
         cancelled = False
 
-        for index, image_path in enumerate(
-            self.image_paths
-        ):
+        for index, image_path in enumerate(self.image_paths):
 
             if progress.wasCanceled():
-
                 cancelled = True
-
                 break
 
-            annotation_paths = json_index.get(
-                image_path.stem.casefold(),
-                []
+            annotation_path = self.annotation_index.get(
+                image_path.stem.casefold()
             )
 
-            annotation_path = (
-                annotation_paths[0]
-                if annotation_paths
-                else None
-            )
+            selected_yolo_type = self.yolo_type_combo.currentData()
+
+            if selected_yolo_type == "auto":
+                selected_yolo_type = None
 
             try:
 
                 report = self.checker.check(
                     image_path=image_path,
                     annotation_path=annotation_path,
-                    labels_path=self.labels_path
+                    labels_path=self.labels_path,
+                    annotation_type=selected_yolo_type,
                 )
 
                 self.reports[image_path] = report
@@ -1011,15 +1279,12 @@ class ReviewPage(QWidget):
                 QMessageBox.critical(
                     self,
                     "检测失败",
-                    f"检测 {image_path.name} 时发生异常：\n"
-                    f"{error}"
+                    f"检测 {image_path.name} 时发生异常：\n{error}",
                 )
 
                 return
 
-            progress.setValue(
-                index + 1
-            )
+            progress.setValue(index + 1)
 
             progress.setLabelText(
                 f"正在检测：{image_path.name}"
@@ -1029,9 +1294,7 @@ class ReviewPage(QWidget):
 
         progress.close()
 
-        # 更新界面
         self.refresh_table()
-
         self.update_summary()
 
         self.export_button.setEnabled(
@@ -1041,8 +1304,7 @@ class ReviewPage(QWidget):
         if cancelled:
 
             self.status_label.setText(
-                f"检测已取消，已完成 "
-                f"{len(self.reports)} 张图片"
+                f"检测已取消，已完成 {len(self.reports)} 张图片"
             )
 
         else:
@@ -1052,11 +1314,10 @@ class ReviewPage(QWidget):
             )
 
     # =====================================================
-    # 4. 审核记录读取与保存
+    # 审核记录读取与保存
     # =====================================================
 
     def _get_review_record(self, image_path):
-        """获取图片的审核记录。"""
 
         if self.review_record_service is None:
 
@@ -1071,32 +1332,28 @@ class ReviewPage(QWidget):
             image_path
         )
 
-        record = self.review_records.get(
-            key,
-            {}
-        )
+        record = self.review_records.get(key, {})
 
         return {
             "review_status": record.get(
                 "review_status",
-                "PENDING"
+                "PENDING",
             ),
             "reviewed_at": record.get(
                 "reviewed_at",
-                ""
+                "",
             ),
             "review_note": record.get(
                 "review_note",
-                ""
+                "",
             ),
             "updated_at": record.get(
                 "updated_at",
-                ""
+                "",
             ),
         }
 
     def _save_review_record(self, image_path, record):
-        """保存单张图片的审核记录。"""
 
         if self.review_record_service is None:
 
@@ -1108,9 +1365,7 @@ class ReviewPage(QWidget):
             image_path
         )
 
-        old_record = self.review_records.get(
-            key
-        )
+        old_record = self.review_records.get(key)
 
         self.review_records[key] = dict(record)
 
@@ -1122,33 +1377,19 @@ class ReviewPage(QWidget):
 
         except ReviewRecordError:
 
-            # 保存失败时恢复内存记录
             if old_record is None:
-
-                self.review_records.pop(
-                    key,
-                    None
-                )
-
+                self.review_records.pop(key, None)
             else:
-
                 self.review_records[key] = old_record
 
             raise
 
-    def _save_review_note_value(
-        self,
-        image_path,
-        note
-    ):
-        """保存指定图片的审核备注。"""
+    def _save_review_note_value(self, image_path, note):
 
         if image_path not in self.reports:
             return False
 
-        record = self._get_review_record(
-            image_path
-        )
+        record = self._get_review_record(image_path)
 
         note = note.strip()
 
@@ -1167,7 +1408,7 @@ class ReviewPage(QWidget):
 
             self._save_review_record(
                 image_path,
-                record
+                record,
             )
 
         except ReviewRecordError as error:
@@ -1175,7 +1416,7 @@ class ReviewPage(QWidget):
             QMessageBox.critical(
                 self,
                 "保存失败",
-                str(error)
+                str(error),
             )
 
             return False
@@ -1183,7 +1424,6 @@ class ReviewPage(QWidget):
         return True
 
     def save_current_review_note(self):
-        """保存当前图片的审核备注。"""
 
         image_path = self.current_review_note_image
 
@@ -1192,19 +1432,15 @@ class ReviewPage(QWidget):
 
         if not self._save_review_note_value(
             image_path,
-            self.review_note_edit.text()
+            self.review_note_edit.text(),
         ):
             return
-
-        record = self._get_review_record(
-            image_path
-        )
 
         if image_path in self.reports:
 
             self._populate_details(
                 image_path,
-                self.reports[image_path]
+                self.reports[image_path],
             )
 
         self.status_label.setText(
@@ -1212,7 +1448,7 @@ class ReviewPage(QWidget):
         )
 
     # =====================================================
-    # 5. 刷新图片审核列表
+    # 刷新图片审核列表
     # =====================================================
 
     def refresh_table(self):
@@ -1225,7 +1461,6 @@ class ReviewPage(QWidget):
 
             self.image_table.insertRow(row)
 
-            # 获取对应 JSON 文件
             annotation_path = self.annotation_index.get(
                 image_path.stem.casefold()
             )
@@ -1242,15 +1477,11 @@ class ReviewPage(QWidget):
                 image_path
             )
 
-            review_status = review_record[
-                "review_status"
-            ]
+            review_status = review_record["review_status"]
 
-            review_status_display = (
-                REVIEW_STATUS_LABELS.get(
-                    review_status,
-                    "待处理"
-                )
+            review_status_display = REVIEW_STATUS_LABELS.get(
+                review_status,
+                "待处理",
             )
 
             values = [
@@ -1267,51 +1498,33 @@ class ReviewPage(QWidget):
                 if column == 2:
 
                     if qc_status == "PASS":
-
-                        item.setForeground(
-                            QColor("#27864A")
-                        )
+                        item.setForeground(QColor("#27864A"))
 
                     elif qc_status == "WARNING":
-
-                        item.setForeground(
-                            QColor("#C18A20")
-                        )
+                        item.setForeground(QColor("#C18A20"))
 
                     else:
-
-                        item.setForeground(
-                            QColor("#D04444")
-                        )
+                        item.setForeground(QColor("#D04444"))
 
                 elif column == 3:
 
                     if review_status == "APPROVED":
-
-                        item.setForeground(
-                            QColor("#27864A")
-                        )
+                        item.setForeground(QColor("#27864A"))
 
                     elif review_status == "REJECTED":
-
-                        item.setForeground(
-                            QColor("#D04444")
-                        )
+                        item.setForeground(QColor("#D04444"))
 
                 self.image_table.setItem(
                     row,
                     column,
-                    item
+                    item,
                 )
 
-        self.image_table.resizeColumnsToContents()
-
         if self.image_table.rowCount() > 0:
-
             self.image_table.selectRow(0)
 
     # =====================================================
-    # 6. 更新质量检测统计
+    # 更新质量检测统计
     # =====================================================
 
     def update_summary(self):
@@ -1338,7 +1551,7 @@ class ReviewPage(QWidget):
         )
 
     # =====================================================
-    # 7. 显示图片及检测详情
+    # 显示图片及检测详情
     # =====================================================
 
     def show_selected_report(
@@ -1346,22 +1559,19 @@ class ReviewPage(QWidget):
         current_row,
         current_column,
         previous_row,
-        previous_column
+        previous_column,
     ):
 
         if current_row < 0:
             return
 
-        report_items = list(
-            self.reports.items()
-        )
+        report_items = list(self.reports.items())
 
         if current_row >= len(report_items):
             return
 
         image_path, report = report_items[current_row]
 
-        # 切换图片前，先保存上一张图片的备注
         previous_image = self.current_review_note_image
 
         if (
@@ -1371,10 +1581,9 @@ class ReviewPage(QWidget):
 
             if not self._save_review_note_value(
                 previous_image,
-                self.review_note_edit.text()
+                self.review_note_edit.text(),
             ):
 
-                # 保存失败时恢复原来的选择
                 if previous_row >= 0:
 
                     self.image_table.blockSignals(True)
@@ -1389,20 +1598,17 @@ class ReviewPage(QWidget):
 
         self.current_review_note_image = image_path
 
-        # 更新图片预览
         self.current_pixmap = QPixmap(
             str(image_path)
         )
 
         self.update_preview()
 
-        # 更新标注叠加层和异常对象列表
         self._populate_polygon_issues(report)
 
-        # 更新检测详情
         self._populate_details(
             image_path,
-            report
+            report,
         )
 
     def _populate_polygon_issues(self, report):
@@ -1420,9 +1626,10 @@ class ReviewPage(QWidget):
         issues_by_shape = {}
 
         for issue in report.polygon_issues:
+
             issues_by_shape.setdefault(
                 issue.shape_index,
-                []
+                [],
             ).append(issue)
 
         if not report.polygon_shapes:
@@ -1483,8 +1690,7 @@ class ReviewPage(QWidget):
                     f"[{status.value}] "
                     f"#{shape_index} "
                     f"{shape_info.label} "
-                    f"({shape_info.shape_type})："
-                    f"{message_text}"
+                    f"({shape_info.shape_type})：{message_text}"
                 )
 
                 item = QListWidgetItem(item_text)
@@ -1529,11 +1735,7 @@ class ReviewPage(QWidget):
             int(shape_index)
         )
 
-    def _populate_details(
-        self,
-        image_path,
-        report
-    ):
+    def _populate_details(self, image_path, report):
         """更新右侧质量检测详情及审核信息。"""
 
         self.detail_list.clear()
@@ -1546,9 +1748,31 @@ class ReviewPage(QWidget):
             f"总体状态：{report.overall_status.value}"
         )
 
+        format_labels = {
+            "labelme_json": "LabelMe JSON",
+            "yolo_txt": "YOLO TXT",
+        }
+
+        type_labels = {
+            "labelme": "LabelMe",
+            "detection": "YOLO Detection",
+            "segmentation": "YOLO Segmentation",
+        }
+
         self.detail_list.addItem(
-            f"图片尺寸："
-            f"{report.image_width} × {report.image_height}"
+            f"标注格式：{format_labels.get(report.annotation_format, '未读取')}"
+        )
+
+        self.detail_list.addItem(
+            f"标注类型：{type_labels.get(report.annotation_type, '未读取')}"
+        )
+
+        self.detail_list.addItem(
+            f"标注对象数：{report.annotation_count}"
+        )
+
+        self.detail_list.addItem(
+            f"图片尺寸：{report.image_width} × {report.image_height}"
         )
 
         self.detail_list.addItem(
@@ -1569,40 +1793,29 @@ class ReviewPage(QWidget):
             else "清晰度：无数据"
         )
 
-        self.detail_list.addItem(
-            "—— 检测项目 ——"
-        )
+        self.detail_list.addItem("—— 检测项目 ——")
 
         for check in report.checks:
 
             self.detail_list.addItem(
-                f"[{check.status.value}] "
-                f"{check.name}：{check.message}"
+                f"[{check.status.value}] {check.name}：{check.message}"
             )
 
-        # 人工审核详情
         review_record = self._get_review_record(
             image_path
         )
 
-        review_status = review_record[
-            "review_status"
-        ]
+        review_status = review_record["review_status"]
 
-        review_status_display = (
-            REVIEW_STATUS_LABELS.get(
-                review_status,
-                "待处理"
-            )
+        review_status_display = REVIEW_STATUS_LABELS.get(
+            review_status,
+            "待处理",
         )
 
-        self.detail_list.addItem(
-            "—— 人工审核 ——"
-        )
+        self.detail_list.addItem("—— 人工审核 ——")
 
         self.detail_list.addItem(
-            f"审核状态：{review_status_display}"
-            f" ({review_status})"
+            f"审核状态：{review_status_display} ({review_status})"
         )
 
         if review_record["reviewed_at"]:
@@ -1612,17 +1825,15 @@ class ReviewPage(QWidget):
             )
 
         self.detail_list.addItem(
-            f"审核备注："
-            f"{review_record['review_note'] or '无'}"
+            f"审核备注：{review_record['review_note'] or '无'}"
         )
 
-        # 更新备注输入框
         self.review_note_edit.setText(
             review_record["review_note"]
         )
 
     # =====================================================
-    # 8. 图片预览
+    # 图片预览
     # =====================================================
 
     def update_preview(self):
@@ -1639,7 +1850,7 @@ class ReviewPage(QWidget):
         self.preview_label.update()
 
     # =====================================================
-    # 9. 人工审核状态
+    # 人工审核状态
     # =====================================================
 
     def set_review_status(self, status):
@@ -1655,7 +1866,7 @@ class ReviewPage(QWidget):
             QMessageBox.warning(
                 self,
                 "提示",
-                "请先选择一张图片。"
+                "请先选择一张图片。",
             )
 
             return
@@ -1669,10 +1880,9 @@ class ReviewPage(QWidget):
 
         image_path, report = report_items[row]
 
-        # 先保存当前输入框中的备注
         if not self._save_review_note_value(
             image_path,
-            self.review_note_edit.text()
+            self.review_note_edit.text(),
         ):
             return
 
@@ -1685,7 +1895,6 @@ class ReviewPage(QWidget):
         )
 
         record["review_status"] = status
-
         record["reviewed_at"] = now
 
         record["review_note"] = (
@@ -1698,7 +1907,7 @@ class ReviewPage(QWidget):
 
             self._save_review_record(
                 image_path,
-                record
+                record,
             )
 
         except ReviewRecordError as error:
@@ -1706,24 +1915,22 @@ class ReviewPage(QWidget):
             QMessageBox.critical(
                 self,
                 "审核记录保存失败",
-                str(error)
+                str(error),
             )
 
             return
 
-        # 更新表格
         self.image_table.setItem(
             row,
             3,
             QTableWidgetItem(
                 REVIEW_STATUS_LABELS[status]
-            )
+            ),
         )
 
-        # 更新详情
         self._populate_details(
             image_path,
-            report
+            report,
         )
 
         self.status_label.setText(
@@ -1732,7 +1939,7 @@ class ReviewPage(QWidget):
         )
 
     # =====================================================
-    # 10. 导出 CSV 质量报告
+    # 导出 CSV 质量报告
     # =====================================================
 
     def export_report(self):
@@ -1740,12 +1947,11 @@ class ReviewPage(QWidget):
         if not self.reports:
             return
 
-        # 导出之前保存当前图片的备注
         if self.current_review_note_image is not None:
 
             if not self._save_review_note_value(
                 self.current_review_note_image,
-                self.review_note_edit.text()
+                self.review_note_edit.text(),
             ):
                 return
 
@@ -1753,7 +1959,7 @@ class ReviewPage(QWidget):
             self,
             "导出质量检测报告",
             str(Path.home() / "qc_report.csv"),
-            "CSV Files (*.csv)"
+            "CSV Files (*.csv)",
         )
 
         if not file_path:
@@ -1765,7 +1971,7 @@ class ReviewPage(QWidget):
                 file_path,
                 "w",
                 newline="",
-                encoding="utf-8-sig"
+                encoding="utf-8-sig",
             ) as file:
 
                 writer = csv.writer(file)
@@ -1782,15 +1988,17 @@ class ReviewPage(QWidget):
                     "brightness",
                     "contrast",
                     "sharpness",
+                    "annotation_format",
+                    "annotation_type",
+                    "annotation_count",
+                    "annotation_issues",
                     "check_details",
                 ])
 
                 for image_path, report in self.reports.items():
 
-                    annotation_path = (
-                        self.annotation_index.get(
-                            image_path.stem.casefold()
-                        )
+                    annotation_path = self.annotation_index.get(
+                        image_path.stem.casefold()
                     )
 
                     annotation_name = (
@@ -1799,17 +2007,18 @@ class ReviewPage(QWidget):
                         else ""
                     )
 
-                    review_record = (
-                        self._get_review_record(
-                            image_path
-                        )
+                    review_record = self._get_review_record(
+                        image_path
                     )
 
                     details = " | ".join(
-                        f"{item.name}: "
-                        f"{item.status.value} - "
-                        f"{item.message}"
+                        f"{item.name}: {item.status.value} - {item.message}"
                         for item in report.checks
+                    )
+
+                    annotation_issues = " | ".join(
+                        f"#{item.shape_index} {item.issue_type}: {item.message}"
+                        for item in report.polygon_issues
                     )
 
                     writer.writerow([
@@ -1824,6 +2033,10 @@ class ReviewPage(QWidget):
                         report.brightness,
                         report.contrast,
                         report.sharpness,
+                        report.annotation_format or "",
+                        report.annotation_type or "",
+                        report.annotation_count,
+                        annotation_issues,
                         details,
                     ])
 
@@ -1832,7 +2045,7 @@ class ReviewPage(QWidget):
             QMessageBox.critical(
                 self,
                 "导出失败",
-                str(error)
+                str(error),
             )
 
             return
@@ -1840,5 +2053,5 @@ class ReviewPage(QWidget):
         QMessageBox.information(
             self,
             "导出成功",
-            f"质量报告已保存：\n{file_path}"
+            f"质量报告已保存：\n{file_path}",
         )

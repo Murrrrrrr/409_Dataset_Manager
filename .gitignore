@@ -1,41 +1,163 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
+# ZFTail Studio | 409_Dataset_Manager
+# Keep pyproject.toml, uv.lock, src/, tests/, docs/ and the two shared configs.
+# Use workspace_data/ or a location outside this repository for experiments.
 
-# 虚拟环境
+# Python environments, caches and package metadata
 .venv/
 venv/
+env/
+.uv-cache/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+*.egg-info/
+*.egg
+.eggs/
+__pypackages__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.ipynb_checkpoints/
 
-# IDE
+# Editors, operating systems and local backups
 .idea/
 .vscode/
-
-# macOS
+*.iml
+*.swp
+*.swo
+*~
+*.bak
+*.orig
 .DS_Store
-# windows
-Thumb.db
-desktop.ini
+._*
+.AppleDouble/
+.Spotlight-V100/
+.Trashes/
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+/backup/
+/backups/
+/tmp/
+/temp/
 
-# 测试文件
-.pytest_cache/
-
-# Build
-build/
-dist/
-
-# 本地测试数据
-workspace_data/
-!workspace_data/.gitkeep
-
-# 测试覆盖率文件
-.coverage
-htmlcov/
-
-# 本地环境配置
+# Local credentials and machine-specific settings
 .env
 .env.*
 !.env.example
+.envrc
+.pypirc
+.netrc
+_netrc
+.git-credentials
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+*.local.toml
+/configs/local/
+/configs/private/
 
-# 日志文件
+# Experiment directories, exports and training outputs
+workspace_data/
+/data/
+/datasets/
+/dataset/
+/raw_data/
+/image/
+/images/
+/annotations/
+/labels/
+/metadata/
+/splits/
+/train/
+/val/
+/test/
+/exports/
+/outputs/
+/results/
+/runs/
+/weights/
+/checkpoints/
+/models/
+batch_*/
+*.cache
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.h5
+*.hdf5
+*.npy
+*.npz
+
+# Microscopy images and video, including files outside workspace_data/
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[tT][iI][fF]
+*.[tT][iI][fF][fF]
+*.[bB][mM][pP]
+*.[wW][eE][bB][pP]
+*.[cC][zZ][iI]
+*.[nN][dD]2
+*.[lL][iI][fF]
+*.[aA][vV][iI]
+*.[mM][pP]4
+*.[mM][oO][vV]
+*.[mM][kK][vV]
+
+# LabelMe, COCO, YOLO, review records, source maps and split reports
+*.[jJ][sS][oO][nN]
+*.[jJ][sS][oO][nN][lL]
+*.[tT][xX][tT]
+*.[cC][sS][vV]
+*.[tT][sS][vV]
+*.xlsx
+*.xls
+*.parquet
+data.yaml
+data.yml
+*.sqlite
+*.sqlite3
+*.db
+# Share the project schema and dependency files explicitly.
+!/configs/labels.json
+!/configs/category_library.json
+!/requirements*.txt
+!/LICENSE.txt
+!/uv.lock
+
+# Local logs, deployment archives and generated launchers
+logs/
 *.log
+/build/
+/dist/
+/release/
+/releases/
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+*.dmg
+*.exe
+*.msi
+*.app/
+/01_Check.cmd
+/02_Start.cmd
+/SHA256.json
+/check_*.txt

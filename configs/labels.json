@@ -1,22 +1,60 @@
 {
+    "schema_version": 1,
+
+    "dataset": {
+        "name": "zebrafish_tail_dataset",
+        "display_name": "斑马鱼鱼尾显微图像数据集",
+        "category_library_version": "1.0"
+    },
+
     "classes": [
         {
-            "id": 0,
-            "name": "vessel",
-            "display_name": "血管",
-            "shape_type": "polygon"
+            "yolo_id": 0,
+            "coco_id": 1,
+            "category_key": "vessel",
+            "labelme_labels": [
+                "vessel"
+            ],
+            "supercategory": "anatomical_structure"
         },
         {
-            "id": 1,
-            "name": "tissue_region",
-            "display_name": "组织结构",
-            "shape_type": "polygon"
+            "yolo_id": 1,
+            "coco_id": 2,
+            "category_key": "tissue_region",
+            "labelme_labels": [
+                "tissue_region"
+            ],
+            "supercategory": "anatomical_structure"
         },
         {
-            "id": 2,
-            "name": "cell",
-            "display_name": "细胞",
-            "shape_type": "polygon"
+            "yolo_id": 2,
+            "coco_id": 3,
+            "category_key": "red_blood_cell",
+            "labelme_labels": [
+                "red_blood_cell",
+                "rbc"
+            ],
+            "supercategory": "blood_component"
+        },
+        {
+            "yolo_id": 3,
+            "coco_id": 4,
+            "category_key": "white_blood_cell",
+            "labelme_labels": [
+                "white_blood_cell",
+                "wbc"
+            ],
+            "supercategory": "blood_component"
+        },
+        {
+            "yolo_id": 4,
+            "coco_id": 5,
+            "category_key": "platelet",
+            "labelme_labels": [
+                "platelet",
+                "plt"
+            ],
+            "supercategory": "blood_component"
         }
     ]
 }
