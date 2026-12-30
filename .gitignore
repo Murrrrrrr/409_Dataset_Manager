@@ -1,4 +1,4 @@
-# ZFTail Studio | 409_Dataset_Manager
+# 409_Dataset_Manager
 # Keep pyproject.toml, uv.lock, src/, tests/, docs/ and the two shared configs.
 # Use workspace_data/ or a location outside this repository for experiments.
 
@@ -161,3 +161,22 @@ logs/
 /02_Start.cmd
 /SHA256.json
 /check_*.txt
+
+
+# ZFTail Studio Windows build artifacts
+/dist/
+/build/
+
+*.exe
+*.msi
+*.msix
+*.zip
+
+/runtime/
+
+ZFTail_Win11_*.zip
+ZFTail_Launcher.zip
+
+# Build and runtime logs
+ZFTail-start.log
+check_*.txt
